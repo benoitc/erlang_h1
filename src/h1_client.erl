@@ -6,7 +6,8 @@
 %% Opens a TCP or TLS socket, starts an h1_connection in client mode,
 %% transfers socket ownership, activates the connection, and waits for
 %% the `connected' event (matching h2's connect/activate/wait_connected
-%% sequence).
+%% sequence). The connection is not linked to the caller: it monitors
+%% it, and reports every close with `{h1, Conn, {closed, Reason}}'.
 -module(h1_client).
 
 -export([connect/3]).
@@ -70,12 +71,14 @@ is_ip_literal(H) ->
 start_connection(Host, Socket, Transport, Opts, Timeout) ->
     ConnOpts0 = maps:without([transport, ssl_opts, connect_timeout, timeout], Opts),
     ConnOpts = ConnOpts0#{peer_host => peer_host_bin(Host)},
-    case h1_connection:start_link(client, Socket, self(), ConnOpts) of
+    %% Not linked: the connection monitors us and reports every close with
+    %% `{closed, Reason}', so a server closing it does not kill the caller.
+    %% Without the link, each failure below must stop the connection.
+    case h1_connection:start(client, Socket, self(), ConnOpts) of
         {ok, Pid} ->
             case transfer(Transport, Socket, Pid) of
                 ok ->
-                    _ = h1_connection:activate(Pid),
-                    case h1_connection:wait_connected(Pid, Timeout) of
+                    case activate(Pid, Timeout) of
                         ok -> {ok, Pid};
                         {error, Reason} ->
                             try h1_connection:close(Pid) catch _:_ -> ok end,
@@ -89,6 +92,17 @@ start_connection(Host, Socket, Transport, Opts, Timeout) ->
         {error, Reason} ->
             close(Transport, Socket),
             {error, Reason}
+    end.
+
+%% activate/1 and wait_connected/2 are calls, which exit when the connection
+%% is gone or the wait times out. Return the error so the caller stops the
+%% connection instead of leaving it running.
+activate(Pid, Timeout) ->
+    try
+        _ = h1_connection:activate(Pid),
+        h1_connection:wait_connected(Pid, Timeout)
+    catch
+        exit:{Reason, {gen_statem, call, _}} -> {error, Reason}
     end.
 
 transfer(gen_tcp, Socket, Pid) -> gen_tcp:controlling_process(Socket, Pid);

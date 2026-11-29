@@ -1914,7 +1914,8 @@ holds_input(#state{held = Held}) -> is_binary(Held) andalso Held =/= <<>>.
 %% point where the connection closes (`close_at'), nothing more is sent
 %% on it and no new request is accepted. Its own response is never read.
 %% The stop reason is `normal', as for close/1: the owner asked for it, and
-%% the connection is linked to an owner that may not trap exits.
+%% a connection from start_link/4 is linked to an owner that may not trap
+%% exits.
 client_cancel(From, #stream{id = StreamId} = Stream, State) ->
     Reply = {reply, From, ok},
     %% The close point only moves down: a later cancel must not move it, or
