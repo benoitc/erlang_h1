@@ -37,6 +37,7 @@
                      | expect_timeout
                      | peer_closed
                      | upgrade_rejected
+                     | unexpected_upgrade
                      | keepalive_limit_reached
                      | pipeline_disabled
                      | goaway_sent.
@@ -74,6 +75,7 @@ classify(expect_timeout)           -> timeout;
 classify(peer_closed)              -> closed;
 classify({closed, _})              -> closed;
 classify(upgrade_rejected)         -> server_error;
+classify(unexpected_upgrade)       -> server_error;
 classify(keepalive_limit_reached)  -> closed;
 classify(pipeline_disabled)        -> client_error;
 classify(goaway_sent)              -> closed;
@@ -135,6 +137,7 @@ format(expect_timeout)           -> "No 100 Continue received within timeout";
 format(peer_closed)              -> "Peer closed the connection";
 format({closed, Reason})         -> "Connection closed: " ++ io_lib:format("~p", [Reason]);
 format(upgrade_rejected)         -> "Requested Upgrade was rejected";
+format(unexpected_upgrade)       -> "Server switched protocols without an upgrade request";
 format(keepalive_limit_reached)  -> "Keep-alive request limit reached";
 format(pipeline_disabled)        -> "Pipelining is disabled on this connection";
 format(goaway_sent)              -> "Connection graceful shutdown in progress";

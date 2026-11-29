@@ -25,7 +25,9 @@
     client_upgrade_refused_then_closed/1,
     client_upgrade_refused_kept_open/1,
     client_upgrade_waits_past_interim/1,
-    upgrade_refused_by_h1_server/1
+    upgrade_refused_by_h1_server/1,
+    client_unexpected_101/1,
+    client_unexpected_101_upgrade_header/1
 ]).
 
 all() ->
@@ -38,7 +40,8 @@ all() ->
      client_upgrade_refused_then_closed,
      client_upgrade_refused_kept_open,
      client_upgrade_waits_past_interim,
-     upgrade_refused_by_h1_server].
+     upgrade_refused_by_h1_server,
+     client_unexpected_101, client_unexpected_101_upgrade_header].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(h1),
@@ -532,6 +535,48 @@ upgrade_refused_by_h1_server(Config0) ->
     {Id, 403} = response_event(Conn),
     ?assertEqual(<<"forbidden">>, body_events(Conn, Id)),
     h1:close(Conn).
+
+%% ----------------------------------------------------------------------------
+%% Client: a 101 nobody asked for
+%% ----------------------------------------------------------------------------
+%%
+%% RFC 9110 §7.8: a server switches only to a protocol the request offered,
+%% and only h1:upgrade/3,4 waits to take the socket. A 101 to any other
+%% request stops the connection with `unexpected_upgrade'. The bytes after
+%% it, here shaped like a response, are never read as HTTP/1.1.
+
+%% A plain request.
+client_unexpected_101(_Config) ->
+    unexpected_101([]).
+
+%% A request carrying its own Upgrade header, sent with h1:request.
+client_unexpected_101_upgrade_header(_Config) ->
+    unexpected_101([{<<"connection">>, <<"upgrade">>},
+                    {<<"upgrade">>, <<"foo">>}]).
+
+unexpected_101(Headers) ->
+    {Conn, Srv} = raw_client(),
+    Ref = erlang:monitor(process, Conn),
+    {ok, _Id} = h1:request(Conn, <<"GET">>, <<"/plain">>, Headers),
+    _ = recv_until_headers(Srv),
+    ok = gen_tcp:send(Srv, <<"HTTP/1.1 101 Switching Protocols\r\n"
+                             "connection: upgrade\r\n"
+                             "upgrade: foo\r\n\r\n"
+                             "HTTP/1.1 200 OK\r\n"
+                             "content-length: 2\r\n\r\nhi">>),
+    {Events, Reason} = events_until_down(Conn, Ref, []),
+    ?assertEqual({shutdown, unexpected_upgrade}, Reason),
+    ?assertEqual([{closed, {shutdown, unexpected_upgrade}}],
+                 [E || E <- Events, E =/= connected]),
+    ?assertEqual({error, closed}, gen_tcp:recv(Srv, 0, 2000)),
+    gen_tcp:close(Srv).
+
+events_until_down(Conn, Ref, Acc) ->
+    receive
+        {h1, Conn, Event} -> events_until_down(Conn, Ref, [Event | Acc]);
+        {'DOWN', Ref, process, Conn, Reason} -> {lists:reverse(Acc), Reason}
+    after 5000 -> ct:fail({still_running, lists:reverse(Acc)})
+    end.
 
 %% The next `{response, ...}' event as `{StreamId, Status}'.
 response_event(Conn) ->
