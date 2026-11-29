@@ -1144,7 +1144,9 @@ drive_parser({headers_complete, P}, State, Mode) ->
                          State2, Mode);
         {pause, State2}    -> {ok, State2};
         {upgrade_client, Stream, Parser, State2} ->
-            {upgrade_client, Stream, Parser, State2}
+            {upgrade_client, Stream, Parser, State2};
+        {error, Reason, State2} ->
+            {error, Reason, State2}
     end;
 drive_parser({ok, Chunk, P}, State, Mode) ->
     %% Peek ahead: if the next parser event is `{done, Rest}', this chunk
@@ -1232,6 +1234,12 @@ on_headers_complete(#state{mode = client, current_stream = Id} = State, client) 
             notify(State1#state.owner,
                    {informational, Id, Status, Headers}, self()),
             continue_after_informational(State1, Id);
+        101 when Stream1#stream.upgrade_from =:= undefined ->
+            %% RFC 9110 §7.8: a server switches only to a protocol the
+            %% request offered, and only upgrade/3,4 waits to take the
+            %% socket. The bytes after this 101 belong to another protocol,
+            %% so stop rather than read them as HTTP/1.1.
+            {error, unexpected_upgrade, put_stream(Stream1, State)};
         101 ->
             {upgrade_client, Stream1, State#state.parser, put_stream(Stream1, State)};
         _ when Status >= 100, Status =< 199 ->

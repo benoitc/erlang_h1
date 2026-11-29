@@ -795,6 +795,7 @@ Failures return `{error, Reason}` from API calls or appear as `{closed, Reason}`
 | `requests_pending` | client: `h1:upgrade/3,4` while responses to earlier requests are still arriving |
 | `upgrade_pending` | client: a new request while an upgrade waits for its answer |
 | `{http_status, Status, Headers}` | client: `h1:upgrade/3,4` refused with a final status other than 101 |
+| `unexpected_upgrade` | client: a 101 to a request not sent with `h1:upgrade/3,4`; the connection closes |
 
 ## Using with Ranch
 

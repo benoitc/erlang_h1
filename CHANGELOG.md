@@ -18,6 +18,10 @@ follow [Semantic Versioning](https://semver.org/).
   no longer linked to the process that opens it: it watches its owner,
   stops with `{shutdown, owner_down}` when the owner exits, and reports
   every close with `{closed, Reason}`.
+- A client connection crashed when a server answered 101 Switching
+  Protocols to a request not sent with `h1:upgrade/3,4`. It now closes
+  with the reason `unexpected_upgrade`, and the bytes the server sent
+  after the 101 are never read as HTTP/1.1.
 
 ### Changed
 
