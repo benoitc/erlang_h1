@@ -26,7 +26,7 @@
 -behaviour(gen_statem).
 
 %% Public API (mirrors h2_connection where possible)
--export([start_link/3, start_link/4]).
+-export([start/4, start_link/3, start_link/4]).
 -export([activate/1]).
 -export([wait_connected/1, wait_connected/2]).
 -export([send_request/5, send_request_with_body/5]).
@@ -199,6 +199,16 @@
 %% ----------------------------------------------------------------------------
 %% Public API
 %% ----------------------------------------------------------------------------
+
+%% @doc As start_link/4, without the link. The connection monitors
+%% `Owner': it stops with `{shutdown, owner_down}' when the owner exits,
+%% and tells the owner of every close with `{h1, Conn, {closed, Reason}}',
+%% so its exit never reaches the owner as a signal. Hand `Socket' to the
+%% returned process, then call activate/1.
+-spec start(mode(), gen_tcp:socket() | ssl:sslsocket(), pid(), map()) ->
+    gen_statem:start_ret().
+start(Mode, Socket, Owner, Opts) ->
+    gen_statem:start(?MODULE, {Mode, Socket, Owner, Opts}, []).
 
 start_link(client, Socket, Opts) ->
     gen_statem:start_link(?MODULE, {client, Socket, self(), Opts}, []);
