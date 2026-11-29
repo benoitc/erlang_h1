@@ -46,7 +46,15 @@
     informational_rejects_http_1_0/1,
     informational_rejects_mid_response/1,
     stop_closes_keepalive/1,
-    stop_accepting_keeps_serving/1
+    stop_accepting_keeps_serving/1,
+    owner_survives_server_close/1,
+    owner_trapping_gets_no_exit/1,
+    handoff_caller_survives_server_close/1,
+    handoff_caller_exit_keeps_connection/1,
+    owner_down_stops_connection/1,
+    owner_down_after_handoff_stops_connection/1,
+    owner_killed_during_connect/1,
+    owner_dead_at_start/1
 ]).
 
 all() ->
@@ -67,7 +75,13 @@ all() ->
             peername_tcp, informational_early_hints,
             informational_rejects_invalid, informational_rejects_http_1_0,
             informational_rejects_mid_response,
-            stop_closes_keepalive, stop_accepting_keeps_serving],
+            stop_closes_keepalive, stop_accepting_keeps_serving,
+            owner_survives_server_close, owner_trapping_gets_no_exit,
+            handoff_caller_survives_server_close,
+            handoff_caller_exit_keeps_connection,
+            owner_down_stops_connection,
+            owner_down_after_handoff_stops_connection,
+            owner_killed_during_connect, owner_dead_at_start],
     case os:find_executable("openssl") of
         false -> Base;
         _ -> Base ++ [get_tls, peername_tls, tls_mutual_auth]
@@ -135,6 +149,11 @@ trailer_handler(Conn, StreamId, _M, _P, _H) ->
                            {<<"trailer">>, <<"x-checksum">>}]),
     ok = h1:send_data(Conn, StreamId, <<"body">>, false),
     ok = h1:send_trailers(Conn, StreamId, [{<<"x-checksum">>, <<"deadbeef">>}]).
+
+%% Answer and close, as a server does after its last response.
+close_handler(Conn, StreamId, _M, _P, _H) ->
+    ok = h1:respond(Conn, StreamId, 200, [{<<"connection">>, <<"close">>}],
+                    <<"bye">>).
 
 %% Echo the connection's view of the client address so the test can
 %% compare it against the client socket's sockname.
@@ -780,8 +799,263 @@ stop_accepting_keeps_serving(Config0) ->
     {save_config, Config0}.
 
 %% ----------------------------------------------------------------------------
+%% Client owner
+%% ----------------------------------------------------------------------------
+%% A client connection is not linked to its owner: it monitors the owner and
+%% reports every close with `{closed, Reason}'. A server closing the
+%% connection never reaches the owner, or the process that called connect,
+%% as an exit signal.
+
+%% The server answers with `Connection: close' and closes. The owner, which
+%% does not trap exits, gets the whole response and `{closed, peer_closed}',
+%% and is still alive.
+owner_survives_server_close(_Config) ->
+    with_server(fun close_handler/5, fun(Port) ->
+        {Owner, Saw} = run_owner(Port, false),
+        assert_closed_response(Saw),
+        ?assert(is_process_alive(Owner)),
+        exit(Owner, kill)
+    end).
+
+%% The same with an owner that traps exits: it gets no `{'EXIT', Conn, _}'.
+owner_trapping_gets_no_exit(_Config) ->
+    with_server(fun close_handler/5, fun(Port) ->
+        {Owner, Saw} = run_owner(Port, true),
+        assert_closed_response(Saw),
+        ?assertEqual([], maps:get(exits, Saw)),
+        exit(Owner, kill)
+    end).
+
+%% The process that called connect hands the connection to this one, then
+%% the server closes: that process is still alive.
+handoff_caller_survives_server_close(_Config) ->
+    with_server(fun close_handler/5, fun(Port) ->
+        {Caller, Conn} = spawn_connect(Port, false),
+        CRef = erlang:monitor(process, Caller),
+        ok = h1:controlling_process(Conn, self()),
+        assert_closed_response(get_until_down(Conn)),
+        receive
+            {'DOWN', CRef, process, Caller, Reason} ->
+                ct:fail({caller_died, Reason})
+        after 200 -> ok
+        end,
+        exit(Caller, kill)
+    end).
+
+%% After a hand-off, the process that called connect exits normally: the
+%% connection keeps serving its new owner.
+handoff_caller_exit_keeps_connection(_Config) ->
+    with_server(fun echo_handler/5, fun(Port) ->
+        Test = self(),
+        {Caller, CRef} = spawn_monitor(fun() ->
+            {ok, Conn} = h1:connect("127.0.0.1", Port, #{transport => tcp}),
+            ok = h1:controlling_process(Conn, Test),
+            Test ! {conn, self(), Conn}
+        end),
+        Conn = receive {conn, Caller, C} -> C after 5000 -> ct:fail(no_conn) end,
+        receive {'DOWN', CRef, process, Caller, normal} -> ok
+        after 5000 -> ct:fail(caller_alive)
+        end,
+        {ok, Id} = h1:request(Conn, <<"GET">>, <<"/">>,
+                              [{<<"host">>, <<"localhost">>}]),
+        ?assertEqual({200, <<"hello world">>},
+                     begin {S, _, B} = collect_response(Conn, Id), {S, B} end),
+        h1:close(Conn)
+    end).
+
+%% The owner is killed and the connection stops with
+%% `{shutdown, owner_down}', not with the owner's exit reason.
+owner_down_stops_connection(_Config) ->
+    with_server(fun echo_handler/5, fun(Port) ->
+        {Owner, Conn} = spawn_connect(Port, false),
+        ?assertEqual({shutdown, owner_down}, kill_and_wait(Owner, Conn))
+    end).
+
+%% Guard: the same for the owner a connection was handed to. The process
+%% that called connect traps exits and stays alive, so only the new owner's
+%% monitor can stop the connection.
+owner_down_after_handoff_stops_connection(_Config) ->
+    with_server(fun echo_handler/5, fun(Port) ->
+        {Caller, Conn} = spawn_connect(Port, true),
+        Owner = spawn(fun stay_alive/0),
+        Caller ! {handoff, Conn, Owner, self()},
+        receive {handed_off, Caller, ok} -> ok
+        after 5000 -> ct:fail(no_handoff)
+        end,
+        ?assertEqual({shutdown, owner_down}, kill_and_wait(Owner, Conn)),
+        exit(Caller, kill)
+    end).
+
+%% Guard: the owner is killed while connect is starting the connection.
+%% Each kill lands 0 to 990 us after the connection process is spawned, and
+%% that process must stop. At least one kill must land before connect
+%% returned, or the window was never hit.
+owner_killed_during_connect(_Config) ->
+    with_server(fun echo_handler/5, fun(Port) ->
+        Hits = lists:sum([kill_connect(Port, D)
+                          || D <- lists:seq(0, 990, 10)]),
+        ct:log("~b of 100 kills landed before connect returned", [Hits]),
+        ?assert(Hits > 0)
+    end).
+
+%% Guard: the owner is already dead when the connection starts, as when it
+%% dies inside start/4 before init/1 takes its monitor. The monitor fires at
+%% once and the connection stops with `{shutdown, owner_down}'.
+owner_dead_at_start(_Config) ->
+    with_server(fun echo_handler/5, fun(Port) ->
+        {ok, Sock} = gen_tcp:connect("127.0.0.1", Port,
+                                     [binary, {active, false}]),
+        {Owner, ORef} = spawn_monitor(fun() -> ok end),
+        receive {'DOWN', ORef, process, Owner, _} -> ok end,
+        Test = self(),
+        Starter = spawn(fun() ->
+            receive go -> ok end,
+            Test ! {started, self(),
+                    h1_connection:start(client, Sock, Owner, #{})}
+        end),
+        1 = erlang:trace(Starter, true, [procs, set_on_spawn, {tracer, Test}]),
+        Starter ! go,
+        Conn = receive {started, Starter, {ok, C}} -> C
+               after 5000 -> ct:fail(not_started)
+               end,
+        receive {trace, Conn, exit, Reason} ->
+            ?assertEqual({shutdown, owner_down}, Reason)
+        after 5000 -> ct:fail(connection_left)
+        end,
+        flush_trace(),
+        gen_tcp:close(Sock)
+    end).
+
+%% ----------------------------------------------------------------------------
 %% Helpers
 %% ----------------------------------------------------------------------------
+
+with_server(Handler, Fun) ->
+    {ok, Ref} = h1:start_server(0, #{transport => tcp, handler => Handler,
+                                     acceptors => 1}),
+    try Fun(h1:server_port(Ref))
+    after h1:stop_server(Ref)
+    end.
+
+stay_alive() ->
+    receive after infinity -> ok end.
+
+%% Spawn a process that connects and stays alive; it hands the connection
+%% over on request. Returns it and the connection.
+spawn_connect(Port, Trap) ->
+    Test = self(),
+    Pid = spawn(fun() ->
+        _ = process_flag(trap_exit, Trap),
+        {ok, Conn} = h1:connect("127.0.0.1", Port, #{transport => tcp}),
+        Test ! {conn, self(), Conn},
+        receive
+            {handoff, Conn, To, From} ->
+                From ! {handed_off, self(), h1:controlling_process(Conn, To)},
+                stay_alive()
+        end
+    end),
+    receive {conn, Pid, Conn} -> {Pid, Conn}
+    after 5000 -> ct:fail(no_conn)
+    end.
+
+%% Spawn an owner that connects, sends one GET and reports what it received
+%% until the connection is gone. Fails if the owner dies first.
+run_owner(Port, Trap) ->
+    Test = self(),
+    Owner = spawn(fun() ->
+        _ = process_flag(trap_exit, Trap),
+        {ok, Conn} = h1:connect("127.0.0.1", Port, #{transport => tcp}),
+        Test ! {owner_saw, self(), get_until_down(Conn)},
+        stay_alive()
+    end),
+    Ref = erlang:monitor(process, Owner),
+    receive
+        {owner_saw, Owner, Saw} ->
+            erlang:demonitor(Ref, [flush]),
+            {Owner, Saw};
+        {'DOWN', Ref, process, Owner, Reason} ->
+            ct:fail({owner_died, Reason})
+    after 5000 -> ct:fail(no_owner_report)
+    end.
+
+%% Send one GET on `Conn' and collect what the calling process receives for
+%% it, events and exit signals, until the connection process is gone.
+get_until_down(Conn) ->
+    Ref = erlang:monitor(process, Conn),
+    {ok, Id} = h1:request(Conn, <<"GET">>, <<"/">>,
+                          [{<<"host">>, <<"localhost">>}]),
+    collect_until_down(Conn, Ref, #{id => Id, events => [], exits => []}).
+
+collect_until_down(Conn, Ref, #{events := Es, exits := Xs} = Acc) ->
+    receive
+        {h1, Conn, Event} ->
+            collect_until_down(Conn, Ref, Acc#{events := Es ++ [Event]});
+        {'EXIT', Conn, Reason} ->
+            collect_until_down(Conn, Ref, Acc#{exits := Xs ++ [Reason]});
+        {'DOWN', Ref, process, Conn, Reason} ->
+            %% An exit signal may trail the monitor: give it a moment.
+            Late = receive {'EXIT', Conn, R} -> [R] after 100 -> [] end,
+            Acc#{exits := Xs ++ Late, down => Reason}
+    after 5000 -> ct:fail({no_close, Acc})
+    end.
+
+%% The whole `close_handler/5' response, then the server's close.
+assert_closed_response(#{id := Id, events := Events} = Saw) ->
+    ct:log("received ~p", [Saw]),
+    ?assertMatch({response, Id, 200, _}, lists:keyfind(response, 1, Events)),
+    ?assertEqual(<<"bye">>, << <<D/binary>> || {data, I, D, _} <- Events,
+                                               I =:= Id >>),
+    ?assertMatch([_ | _], [E || {data, I, _, true} = E <- Events, I =:= Id]),
+    ?assert(lists:member({closed, peer_closed}, Events)),
+    ?assertEqual({shutdown, peer_closed}, maps:get(down, Saw)).
+
+kill_and_wait(Owner, Conn) ->
+    Ref = erlang:monitor(process, Conn),
+    exit(Owner, kill),
+    receive {'DOWN', Ref, process, Conn, Reason} -> Reason
+    after 5000 -> ct:fail(connection_survived_owner)
+    end.
+
+%% Run connect in a fresh process and kill it `DelayUs' after it spawns the
+%% connection, then wait for the connection to stop. Returns 1 when the kill
+%% landed before connect returned, else 0.
+kill_connect(Port, DelayUs) ->
+    Test = self(),
+    Owner = spawn(fun() ->
+        receive go -> ok end,
+        {ok, _} = h1:connect("127.0.0.1", Port, #{transport => tcp}),
+        Test ! {connected, self()},
+        stay_alive()
+    end),
+    1 = erlang:trace(Owner, true, [procs, set_on_spawn, {tracer, Test}]),
+    Owner ! go,
+    Conn = receive {trace, Owner, spawn, Pid, _} -> Pid
+           after 5000 -> ct:fail(no_spawn)
+           end,
+    spin(erlang:monotonic_time(microsecond) + DelayUs),
+    exit(Owner, kill),
+    receive {trace, Conn, exit, _} -> ok
+    after 5000 -> ct:fail({connection_left, DelayUs})
+    end,
+    Returned = receive {connected, Owner} -> true after 0 -> false end,
+    flush_trace(),
+    case Returned of
+        true -> 0;
+        false -> 1
+    end.
+
+spin(Until) ->
+    case erlang:monotonic_time(microsecond) >= Until of
+        true -> ok;
+        false -> spin(Until)
+    end.
+
+flush_trace() ->
+    receive
+        {trace, _, _, _} -> flush_trace();
+        {trace, _, _, _, _} -> flush_trace()
+    after 0 -> ok
+    end.
 
 start_tcp_server(Handler, Config) ->
     Opts = #{transport => tcp, handler => Handler, acceptors => 1},
@@ -812,11 +1086,6 @@ limit_probe(LimitOpts, Req) ->
 %% the echoed byte count on success or `{rejected, Status}' if the server
 %% refused the body.
 body_cap_probe(Cap, Size, Framing) ->
-    %% h1:connect links the client connection to us; when the server rejects
-    %% the body and closes, that connection exits {shutdown, peer_closed}.
-    %% Trap exits so the signal arrives as a message instead of killing the
-    %% test process; the {closed, _} owner event still reports the rejection.
-    process_flag(trap_exit, true),
     Opts0 = #{transport => tcp, handler => fun count_body_handler/5,
               acceptors => 1},
     Opts = case Cap of
