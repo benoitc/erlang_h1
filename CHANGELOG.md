@@ -4,6 +4,27 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- A server closing a client connection killed the process that had
+  opened it, although that process already had its response. Any normal
+  close by the server did it: a response with `Connection: close`, an
+  idle close, a keep-alive limit. A process that trapped exits got an
+  exit message on top of the `{closed, Reason}` event, and after
+  `h1:controlling_process/2` the process that had opened the connection
+  could still die with it, or stop it by exiting. A client connection is
+  no longer linked to the process that opens it: it watches its owner,
+  stops with `{shutdown, owner_down}` when the owner exits, and reports
+  every close with `{closed, Reason}`.
+
+### Changed
+
+- If your code relied on dying together with its client connection, it
+  no longer does: watch for the `{closed, Reason}` event, or monitor the
+  connection.
+
 ## [0.13.1] - 2026-11-21
 
 ### Fixed

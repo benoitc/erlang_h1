@@ -68,6 +68,27 @@ Each close reports the reason it happened, whether it closed at once or was stag
 | Client cancel | `normal`, as after `h1:close/1` | `{stream_reset, StreamId, cancel}`, then `{closed, normal}` |
 | The peer leaves | `{shutdown, peer_closed}` | `{stream_reset, StreamId, peer_closed}` for a request in progress |
 
+## A client connection and its owner
+
+A client connection from `h1:connect/2,3` is not linked to its owner. It monitors the owner and tells it of every close with `{h1, Conn, {closed, Reason}}`. You learn that the server closed the connection from that message, never from an exit signal: a server that closes after its response does not kill your process, and a process that traps exits gets no `{'EXIT', Conn, _}`.
+
+```erlang
+receive
+    {h1, Conn, {closed, Reason}} -> handle_close(Reason)
+end.
+```
+
+When the owner exits, the connection stops with `{shutdown, owner_down}` and closes its socket. After `h1:controlling_process/2` the monitor moves to the new owner, and the process that called `h1:connect/2,3` no longer has any tie to the connection.
+
+To get the connection's exit reason, monitor it:
+
+```erlang
+Ref = erlang:monitor(process, Conn),
+receive {'DOWN', Ref, process, Conn, Reason} -> Reason end.
+```
+
+A server connection is started by its listener, or by `h1:serve_socket/2`, and stays linked to it.
+
 ## When a handler fails
 
 If your handler crashes, call `h1:internal_error/2` from the `catch`, as h1's own server loop does. It sends a 500 when no response was started. When a response was already started, it cancels it, so the client sees the response cut short instead of a completed one with error text in its body.
@@ -83,5 +104,6 @@ end.
 - The close point is the `close_at` field in `h1_connection.erl`. `mark_last/2`, `served/2` and `cancel_due/1` set and read it.
 - `server_close/5` is the only place that chooses between closing at once and staging. `input_pending/2` decides. `enter_lingering_close/3` runs the drain.
 - A response to a `CONNECT` becomes the last through `last_after_connect/2`, called where a final response is committed.
-- Tests: `h1_close_SUITE` (last response), `h1_cancel_SUITE` (cancels, handler crashes, the reset during an upload), the refused `CONNECT` cases in `h1_connect_SUITE`, and the early-response cases in `h1_e2e_SUITE`.
+- A client connection is started with `h1_connection:start/4`, not linked to its owner; `h1_client:start_connection/5` stops it on every failure path.
+- Tests: `h1_close_SUITE` (last response), `h1_cancel_SUITE` (cancels, handler crashes, the reset during an upload), the refused `CONNECT` cases in `h1_connect_SUITE`, and the early-response and client owner cases in `h1_e2e_SUITE`.
 - A regression test for a reset must drive a raw `gen_tcp` peer, and must read only after the reset could have arrived. Otherwise the client reads the bytes first and the test passes without the fix. `cancel_during_upload` in `h1_cancel_SUITE` shows the recipe.

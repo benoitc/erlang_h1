@@ -92,7 +92,7 @@ io:format("listening on ~p~n", [h1:server_port(Server)]).
 
 ## Client
 
-`h1:connect/2,3` opens a connection. The calling process becomes the *owner*: all protocol events arrive as messages tagged `{h1, Conn, Event}`.
+`h1:connect/2,3` opens a connection. The calling process becomes the *owner*: all protocol events arrive as messages tagged `{h1, Conn, Event}`. The connection is not linked to the owner: it monitors it, stops when it exits, and reports every close with `{h1, Conn, {closed, Reason}}` (see [docs/closing.md](docs/closing.md)).
 
 ```erlang
 -spec h1:connect(Host, Port)       -> {ok, pid()} | {error, term()}.
