@@ -36,7 +36,7 @@
 -export([continue/2]).
 -export([consume/3, release_window/2]).
 -export([send_informational/4]).
--export([peername/1, peercert/1]).
+-export([peername/1, peercert/1, connection_info/1]).
 -export([upgrade/3, upgrade/4]).
 -export([accept_upgrade/3]).
 -export([accept_connect/3, accept_connect/4]).
@@ -49,7 +49,7 @@
 -export([stream_open/2]).
 -export([set_pipeline/2]).
 -export([close/1]).
--export([transport_of/1]).
+-export([transport_of/1, sock_connection_info/1]).
 
 %% gen_statem callbacks
 -export([init/1, callback_mode/0, terminate/3, code_change/4]).
@@ -116,6 +116,9 @@
     %% Certificate the peer presented in the TLS handshake, read once at
     %% start so it does not depend on the socket afterwards.
     peercert = {error, closed} :: {ok, binary()} | {error, term()},
+    %% Transport, TLS version, ALPN and SNI, read once at start for the
+    %% same reason.
+    conn_info = {error, closed} :: {ok, map()} | {error, term()},
     %% Client-side: hostname (or IP literal) used to build the default
     %% `Host:' header when the caller omits it.
     peer_host              :: undefined | binary(),
@@ -308,7 +311,16 @@ peername(Pid) ->
 %% TCP or when the peer sent none; `{error, closed}' once the connection
 %% process is gone (for example after the socket was handed over).
 peercert(Pid) ->
-    try gen_statem:call(Pid, peercert)
+    call_or_closed(Pid, peercert).
+
+%% @doc Transport, TLS version, ALPN protocol and SNI host name of the
+%% connection, recorded when the connection process started. `{error,
+%% closed}' once the connection process is gone.
+connection_info(Pid) ->
+    call_or_closed(Pid, connection_info).
+
+call_or_closed(Pid, Request) ->
+    try gen_statem:call(Pid, Request)
     catch exit:{Reason, _} when Reason =:= noproc; Reason =:= normal;
                                 Reason =:= shutdown ->
               {error, closed};
@@ -439,6 +451,7 @@ init({Mode, Socket, Owner, Opts}) ->
         owner_ref = Ref,
         peer = Peer,
         peercert = sock_peercert(Transport, Socket),
+        conn_info = sock_connection_info(Socket),
         peer_host = PeerHost,
         parser = Parser,
         parser_opts = ParserOpts,
@@ -767,6 +780,8 @@ handle_event({call, From}, peername, _S, #state{peer = Peer}) ->
     {keep_state_and_data, [{reply, From, {ok, Peer}}]};
 handle_event({call, From}, peercert, _S, #state{peercert = Cert}) ->
     {keep_state_and_data, [{reply, From, Cert}]};
+handle_event({call, From}, connection_info, _S, #state{conn_info = Info}) ->
+    {keep_state_and_data, [{reply, From, Info}]};
 
 handle_event({call, From}, get_settings, _S, _State) ->
     {keep_state_and_data, [{reply, From, #{}}]};
@@ -971,6 +986,40 @@ sock_peername(ssl, S)     -> ssl:peername(S).
 
 sock_peercert(gen_tcp, _S) -> {error, no_peercert};
 sock_peercert(ssl, S)      -> ssl:peercert(S).
+
+%% @doc What a socket runs over: `transport', and over TLS the
+%% `tls_version', the `alpn' protocol when one was negotiated and the
+%% `sni_hostname' the client sent, if any. Same keys as
+%% `h2:connection_info/1'.
+-spec sock_connection_info(gen_tcp:socket() | ssl:sslsocket()) ->
+    {ok, #{transport := tcp | ssl,
+           tls_version => ssl:protocol_version(),
+           alpn => binary(),
+           sni_hostname => string()}} | {error, term()}.
+sock_connection_info(Socket) ->
+    case transport_of(Socket) of
+        gen_tcp -> {ok, #{transport => tcp}};
+        ssl -> ssl_connection_info(Socket)
+    end.
+
+ssl_connection_info(Socket) ->
+    case ssl:connection_information(Socket, [protocol, sni_hostname]) of
+        {ok, Items} ->
+            Info0 = maybe_put(tls_version, proplists:get_value(protocol, Items),
+                              #{transport => ssl}),
+            Info1 = maybe_put(sni_hostname,
+                              proplists:get_value(sni_hostname, Items), Info0),
+            Info = case ssl:negotiated_protocol(Socket) of
+                {ok, Alpn} -> Info1#{alpn => Alpn};
+                _ -> Info1
+            end,
+            {ok, Info};
+        {error, _} = Err ->
+            Err
+    end.
+
+maybe_put(_Key, undefined, Map) -> Map;
+maybe_put(Key, Value, Map) -> Map#{Key => Value}.
 
 close_socket(gen_tcp, S) -> gen_tcp:close(S);
 close_socket(ssl, S)     -> ssl:close(S).

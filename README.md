@@ -34,11 +34,11 @@ was already taken on hex.pm). The OTP application and module atom stay
 
 ```erlang
 %% rebar.config — from hex
-{deps, [{erlang_h1, "0.14.0"}]}.
+{deps, [{erlang_h1, "0.15.0"}]}.
 
 %% Or directly from git
 {deps, [
-    {erlang_h1, {git, "https://github.com/benoitc/erlang_h1.git", {tag, "0.14.0"}}}
+    {erlang_h1, {git, "https://github.com/benoitc/erlang_h1.git", {tag, "0.15.0"}}}
 ]}.
 ```
 
@@ -655,6 +655,37 @@ socket over, the connection is gone: pass the returned socket instead.
 ```
 
 On a client connection it returns the server's certificate.
+
+### Reading the TLS server name (SNI)
+
+Call `h1:connection_info/1` to learn what the connection runs over. It returns
+`{ok, Info}`, where `Info` always has `transport => tcp | ssl`; over TLS it also
+has `tls_version`, `alpn` when a protocol was negotiated, and `sni_hostname`
+when the client sent a server name. The keys are those of
+`h2:connection_info/1`.
+
+Use it to answer 421 Misdirected Request (RFC 9110 section 15.5.20) when a
+request's `Host` names another server than the one the client asked for in the
+TLS handshake:
+
+```erlang
+handle(Conn, StreamId, _Method, _Path, Headers) ->
+    case h1:connection_info(Conn) of
+        {ok, #{sni_hostname := Sni}} ->
+            %% host_matches/2 compares the Host header, without its port,
+            %% to the SNI name, ignoring case.
+            case host_matches(proplists:get_value(<<"host">>, Headers), Sni) of
+                true -> serve(Conn, StreamId);
+                false -> h1:respond(Conn, StreamId, 421, [], <<>>)
+            end;
+        _ ->
+            serve(Conn, StreamId)
+    end.
+```
+
+A client connection has no `sni_hostname`. Like `h1:peercert/1`, it takes the
+socket returned by `h1:accept_upgrade/3` or `h1:accept_connect/3`, and returns
+`{error, closed}` once the connection is gone.
 
 ## Tuning
 

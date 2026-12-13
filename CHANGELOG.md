@@ -4,6 +4,17 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.15.0] - 2026-12-13
+
+### Added
+
+- `h1:connection_info/1` tells you what a connection runs over: TCP or
+  TLS, and over TLS the TLS version, the negotiated ALPN protocol and the
+  server name (SNI) the client sent. Use it, for example, to answer 421
+  Misdirected Request when a request's `Host` differs from the name the
+  client asked for in the TLS handshake. It returns the same keys as
+  `h2:connection_info/1`, so code can treat both protocols alike.
+
 ## [0.14.0] - 2026-11-30
 
 ### Fixed

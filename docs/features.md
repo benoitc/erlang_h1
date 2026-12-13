@@ -115,6 +115,7 @@ h1:get_peer_settings/1
 h1:request_version/2
 h1:peername/1
 h1:peercert/1
+h1:connection_info/1
 ```
 
 The export list mirrors `h2` and `quic_h3` where semantics overlap. H1-specific primitives (`upgrade`, `accept_upgrade`, `continue`, `pipeline`) cover what h2 and h3 have no equivalent of.
@@ -192,6 +193,7 @@ Run everything with `rebar3 eunit` and `rebar3 ct`; the case counts are in their
 - `h1_flow_control_SUITE`: raw-socket cases for `flow_control => manual` on both sides: a reader that never reads, consuming content-length, chunked and (client) close-delimited bodies, `consume/3` after the body and on `auto`, an early 413, a handler that exits, pipelining and `request_timeout` while paused, and the client's connection-wide default.
 - `h1_listener_owner_SUITE`: a server keeps accepting after the process that started it exits.
 - `h1_peercert_SUITE`: `h1:peercert/1` on the server and the client.
+- `h1_connection_info_SUITE`: `h1:connection_info/1` over TLS with and without SNI, over plain TCP, on a client connection, on a handed-over socket and after close.
 - `h1_serve_socket_SUITE`: `h1:serve_socket/2` with a socket the caller accepted, over TCP and TLS with ALPN.
 - `h1_ranch_SUITE`: the h1 client against a Ranch listener embedding `h1_connection`, as in `docs/ranch.md`.
 - `h1_interop_SUITE`: curl / python3 / nginx probes, skipped when the tool is absent.
