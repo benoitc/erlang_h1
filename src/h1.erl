@@ -61,7 +61,7 @@
 -export([close/1]).
 -export([get_settings/1, get_peer_settings/1]).
 -export([request_version/2]).
--export([peername/1, peercert/1]).
+-export([peername/1, peercert/1, connection_info/1]).
 -export([controlling_process/2]).
 
 %% HTTP/1.1-specific
@@ -700,6 +700,46 @@ peercert(Socket) ->
         ssl -> ssl:peercert(Socket);
         gen_tcp -> {error, no_peercert}
     end.
+
+%% @doc What the connection runs over.
+%%
+%% `Info' always has `transport => tcp | ssl'. Over TLS it also has
+%% `tls_version' (for example `` 'tlsv1.3' ''), `alpn' when a protocol was
+%% negotiated, and `sni_hostname' when the client sent a server name (SNI).
+%% A client connection has no `sni_hostname'. The keys are those of
+%% `h2:connection_info/1'.
+%%
+%% Pass the connection, or the socket that `accept_upgrade/3' or
+%% `accept_connect/3,4' returned once the socket was handed over (the
+%% connection process is gone by then and answers `{error, closed}').
+%%
+%% Use it to check a request's `Host' against the name the client asked
+%% for in the TLS handshake, and answer 421 Misdirected Request (RFC 9110
+%% §15.5.20) when they differ:
+%%
+%% ```
+%% handle(Conn, StreamId, _Method, _Path, Headers) ->
+%%     case h1:connection_info(Conn) of
+%%         {ok, #{sni_hostname := Sni}} ->
+%%             %% host_matches/2 compares the Host header, without its
+%%             %% port, to the SNI name, ignoring case.
+%%             case host_matches(proplists:get_value(<<"host">>, Headers), Sni) of
+%%                 true -> serve(Conn, StreamId);
+%%                 false -> h1:respond(Conn, StreamId, 421, [], <<>>)
+%%             end;
+%%         _ ->
+%%             serve(Conn, StreamId)
+%%     end.
+%% '''
+-spec connection_info(connection() | ssl:sslsocket() | gen_tcp:socket()) ->
+    {ok, #{transport := tcp | ssl,
+           tls_version => ssl:protocol_version(),
+           alpn => binary(),
+           sni_hostname => string()}} | {error, term()}.
+connection_info(Conn) when is_pid(Conn) ->
+    h1_connection:connection_info(Conn);
+connection_info(Socket) ->
+    h1_connection:sock_connection_info(Socket).
 
 -spec controlling_process(connection(), pid()) -> ok | {error, term()}.
 controlling_process(Conn, Pid) ->
