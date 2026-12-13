@@ -10,9 +10,9 @@ follow [Semantic Versioning](https://semver.org/).
 
 - A client connecting over TLS to an IP address written as a string,
   such as `"127.0.0.1"`, sent that address as the TLS server name (SNI),
-  which the TLS specification forbids, and checked the server's
-  certificate against it as a host name. It now sends no server name and
-  checks the certificate against the IP address. An IPv6 address such as
+  which the TLS specification forbids. It now sends no server name. The
+  server's certificate is still checked against the IP address. An IPv6
+  address such as
   `"::1"` could not be connected to at all, over TCP or TLS; it now
   connects, and the default `Host` header puts it in brackets.
 

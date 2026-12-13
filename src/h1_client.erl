@@ -28,9 +28,9 @@ connect(Host, Port, Opts) ->
 
 %% An IP literal given as a string is connected to as an address tuple.
 %% Given as a string, `ssl' sends it as the TLS server name, which RFC 6066
-%% §3 forbids, checks the certificate against it as a DNS name, and fails
-%% to resolve an IPv6 literal such as "::1". As a tuple, no server name is
-%% sent and the certificate is checked against the IP address.
+%% §3 forbids, and an IPv6 literal such as "::1" fails to resolve. As a
+%% tuple, no server name is sent; the certificate is still checked against
+%% the IP address.
 connect_host(Host) when is_list(Host) ->
     case inet:parse_address(Host) of
         {ok, Addr} -> Addr;
