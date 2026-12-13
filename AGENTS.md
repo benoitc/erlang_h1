@@ -152,6 +152,7 @@ must not lose bytes or close events queued in the mailbox.
   `h1_handover_SUITE` (bytes and close events across socket handoff),
   `h1_listener_owner_SUITE` (a server outlives the process that started it),
   `h1_peercert_SUITE` (TLS peer certificate),
+  `h1_connection_info_SUITE` (transport, TLS version, ALPN and SNI),
   `h1_bodyless_SUITE` (HEAD / 1xx / 204 / 304 framing on both sides),
   `h1_close_SUITE` (pipelined and handler `Connection: close`, trailers),
   `h1_cancel_SUITE` (a server or client cancel closes the connection),
