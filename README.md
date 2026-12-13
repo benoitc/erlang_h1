@@ -566,7 +566,7 @@ end.
 
 ### Client connecting to a trusted server
 
-Defaults are safe — `{verify, verify_peer}`, OS trust store via `public_key:cacerts_get/0`, hostname verification, and SNI driven by the connect hostname.
+Defaults are safe — `{verify, verify_peer}`, OS trust store via `public_key:cacerts_get/0`, hostname verification, and SNI driven by the connect hostname. When you connect to an IP address, no SNI is sent and the certificate is checked against the address.
 
 ```erlang
 {ok, Conn} = h1:connect("api.example", 443, #{transport => ssl}).

@@ -17,14 +17,20 @@
          socket_after_accept_upgrade/1,
          cleartext_socket/1,
          client_connection/1,
-         after_close/1]).
+         after_close/1,
+         client_ipv4_literal/1,
+         client_ipv6_literal/1,
+         client_ipv6_literal_tcp/1,
+         client_explicit_sni/1]).
 
 all() ->
     case os:find_executable("openssl") of
         false -> {skip, no_openssl};
         _ -> [tls_with_sni, tls_without_sni, cleartext,
               socket_after_accept_upgrade, cleartext_socket,
-              client_connection, after_close]
+              client_connection, after_close,
+              client_ipv4_literal, client_ipv6_literal,
+              client_ipv6_literal_tcp, client_explicit_sni]
     end.
 
 init_per_suite(Config) ->
@@ -167,6 +173,62 @@ after_close(_Config) ->
         h1:stop_server(Ref)
     end.
 
+%% An IP literal is never sent as the TLS server name (RFC 6066 §3), and
+%% the default Host header carries it as given.
+client_ipv4_literal(Config) ->
+    Ref = start_tls_server(Config, host_handler(self())),
+    try
+        {Info, Host} = client_get("127.0.0.1", Ref, ssl, []),
+        ?assertMatch(#{transport := ssl}, Info),
+        ?assertNot(maps:is_key(sni_hostname, Info)),
+        ?assertEqual(<<"127.0.0.1">>, Host)
+    after
+        h1:stop_server(Ref)
+    end.
+
+%% An IPv6 literal connects over TLS, sends no server name, and goes in
+%% brackets in the default Host header (RFC 9110 §7.2).
+client_ipv6_literal(Config) ->
+    #{cert := Cert, key := Key} = ?config(certs, Config),
+    with_ipv6(fun() ->
+        {ok, Ref} = h1:start_server(0, #{transport => ssl, ip => {0,0,0,0,0,0,0,1},
+                                         cert => Cert, key => Key,
+                                         handler => host_handler(self()),
+                                         acceptors => 1}),
+        try
+            {Info, Host} = client_get("::1", Ref, ssl, []),
+            ?assertNot(maps:is_key(sni_hostname, Info)),
+            ?assertEqual(<<"[::1]">>, Host)
+        after
+            h1:stop_server(Ref)
+        end
+    end).
+
+client_ipv6_literal_tcp(_Config) ->
+    with_ipv6(fun() ->
+        {ok, Ref} = h1:start_server(0, #{ip => {0,0,0,0,0,0,0,1},
+                                         handler => host_handler(self()),
+                                         acceptors => 1}),
+        try
+            {Info, Host} = client_get("::1", Ref, tcp, []),
+            ?assertEqual(#{transport => tcp}, Info),
+            ?assertEqual(<<"[::1]">>, Host)
+        after
+            h1:stop_server(Ref)
+        end
+    end).
+
+%% A server name the caller sets in ssl_opts is sent as is.
+client_explicit_sni(Config) ->
+    Ref = start_tls_server(Config, host_handler(self())),
+    try
+        {Info, _Host} = client_get("127.0.0.1", Ref, ssl,
+                                   [{server_name_indication, "h1.example"}]),
+        ?assertMatch(#{sni_hostname := "h1.example"}, Info)
+    after
+        h1:stop_server(Ref)
+    end.
+
 %% ----------------------------------------------------------------------------
 %% Helpers
 %% ----------------------------------------------------------------------------
@@ -175,6 +237,32 @@ report_handler(Test) ->
     fun(Conn, StreamId, _Method, _Path, _Headers) ->
         Test ! {info, h1:connection_info(Conn)},
         h1:respond(Conn, StreamId, 200, [], <<"ok">>)
+    end.
+
+host_handler(Test) ->
+    fun(Conn, StreamId, _Method, _Path, Headers) ->
+        {ok, Info} = h1:connection_info(Conn),
+        Test ! {info, {Info, proplists:get_value(<<"host">>, Headers)}},
+        h1:respond(Conn, StreamId, 200, [], <<"ok">>)
+    end.
+
+client_get(Host, Ref, Transport, SslOpts) ->
+    Opts = case Transport of
+        ssl -> #{transport => ssl, ssl_opts => [{verify, verify_none} | SslOpts]};
+        tcp -> #{}
+    end,
+    {ok, Conn} = h1:connect(Host, h1:server_port(Ref), Opts),
+    try
+        {ok, _} = h1:request(Conn, <<"GET">>, <<"/">>, []),
+        receive_info()
+    after
+        h1:close(Conn)
+    end.
+
+with_ipv6(Fun) ->
+    case gen_tcp:listen(0, [inet6, {ip, {0,0,0,0,0,0,0,1}}]) of
+        {ok, L} -> _ = gen_tcp:close(L), Fun();
+        {error, _} -> {skip, no_ipv6_loopback}
     end.
 
 receive_info() ->
