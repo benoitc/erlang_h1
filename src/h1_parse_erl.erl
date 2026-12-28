@@ -353,22 +353,35 @@ parse_header_step(#h1_parser{} = St) ->
 %% Bound the whole header (or trailer) block so a peer can't grow the
 %% buffer without end, whether by dribbling a line that never terminates
 %% or by stacking headers that stay under the per-field and count limits.
-parse_header_line(#h1_parser{buffer = B, header_bytes = HB,
+%% Locate the line terminator within the remaining header-block budget
+%% first so coalesced body (or pipelined) bytes after the headers do not
+%% count against max_header_block_size.
+parse_header_line(#h1_parser{header_bytes = HB,
                              max_header_block_size = Max})
-    when HB + byte_size(B) > Max ->
+    when HB >= Max ->
     {error, header_block_too_large};
-%% Find the end of one header line with a single scan for LF (accepting
-%% either CRLF or a bare LF), instead of a probe split followed by a
-%% consume split. The line and remainder are reference slices, not copies.
-parse_header_line(#h1_parser{buffer = B} = St) ->
-    case binary:match(B, <<"\n">>) of
+parse_header_line(#h1_parser{buffer = <<>>} = St) ->
+    {more, St};
+parse_header_line(#h1_parser{buffer = B, header_bytes = HB,
+                             max_header_block_size = Max} = St) ->
+    Remaining = Max - HB,
+    BufLen = byte_size(B),
+    Match = case BufLen =< Remaining of
+        true  -> binary:match(B, <<"\n">>);
+        false -> binary:match(B, <<"\n">>, [{scope, {0, Remaining}}])
+    end,
+    case Match of
         nomatch ->
-            {more, St};
+            case BufLen > Remaining of
+                true  -> {error, header_block_too_large};
+                false -> {more, St}
+            end;
         {Pos, 1} ->
-            RestLen = byte_size(B) - (Pos + 1),
-            St1 = St#h1_parser{header_bytes = St#h1_parser.header_bytes + Pos + 1},
+            LineBytes = Pos + 1,
+            RestLen = BufLen - LineBytes,
+            St1 = St#h1_parser{header_bytes = HB + LineBytes},
             dispatch_header_line(line_before_lf(B, Pos),
-                                 binary:part(B, Pos + 1, RestLen), St1)
+                                 binary:part(B, LineBytes, RestLen), St1)
     end.
 
 %% Bytes before the LF, dropping a trailing CR when the line ended in CRLF.
@@ -415,14 +428,46 @@ dispatch_header_line(Line, Rest, St) ->
     end.
 
 %% RFC 9112 §5.3: accept obs-fold by rewriting the leading whitespace to a
-%% single space, re-checking the folded value against max_header_value_size.
-obs_fold(Line, Rest, St) ->
-    Max = St#h1_parser.max_header_value_size,
+%% single space, re-checking the folded value against max_header_value_size
+%% and bounding the continuation line against max_header_block_size without
+%% scanning or copying any body bytes coalesced after the headers.
+obs_fold(Line, Rest, #h1_parser{header_bytes = HB,
+                                max_header_block_size = MaxBlock,
+                                max_header_value_size = MaxVal,
+                                max_header_name_size = MaxName} = St) ->
+    Remaining = MaxBlock - HB,
+    MaxLine = MaxVal + MaxName + 2,
     Tail = binary:part(Rest, 1, byte_size(Rest) - 1),
-    Folded = iolist_to_binary([Line, $\s, Tail]),
-    case byte_size(Folded) > Max + St#h1_parser.max_header_name_size + 2 of
-        true  -> {error, header_value_too_long};
-        false -> parse_header_line(St#h1_parser{buffer = Folded})
+    TailLen = byte_size(Tail),
+    ScopeLen = min(TailLen, max(0, Remaining - 1)),
+    case binary:match(Tail, <<"\n">>, [{scope, {0, ScopeLen}}]) of
+        {ContPos, 1} ->
+            ContBytes = ContPos + 2,
+            ContLine = line_before_lf(Tail, ContPos),
+            FoldedLen = byte_size(Line) + 1 + byte_size(ContLine),
+            if
+                FoldedLen > MaxLine ->
+                    {error, header_value_too_long};
+                HB + ContBytes > MaxBlock ->
+                    {error, header_block_too_large};
+                true ->
+                    NewLine = <<Line/binary, $\s, ContLine/binary>>,
+                    NewRest = binary:part(Tail, ContPos + 1,
+                                          TailLen - (ContPos + 1)),
+                    dispatch_header_line(
+                        NewLine, NewRest,
+                        St#h1_parser{header_bytes = HB + ContBytes})
+            end;
+        nomatch ->
+            if
+                HB + byte_size(Rest) > MaxBlock ->
+                    {error, header_block_too_large};
+                byte_size(Line) + 1 + TailLen > MaxLine ->
+                    {error, header_value_too_long};
+                true ->
+                    Folded = <<Line/binary, $\s, Tail/binary>>,
+                    {more, St#h1_parser{buffer = Folded}}
+            end
     end.
 
 split_header(Line) ->
@@ -809,11 +854,16 @@ read_chunk(Data, Size) ->
 %% Trailers (after the final 0-size chunk)
 %% ----------------------------------------------------------------------------
 
-parse_trailer_step(#h1_parser{buffer = B} = St) ->
+parse_trailer_step(#h1_parser{buffer = B, header_bytes = HB,
+                              max_header_block_size = Max} = St) ->
     case match_crlf_prefix(B) of
+        crlf when HB > 0, HB + 2 > Max ->
+            {error, header_block_too_large};
         crlf ->
             <<_:16, Rest/binary>> = B,
             {done, Rest};
+        lf when HB > 0, HB + 1 > Max ->
+            {error, header_block_too_large};
         lf ->
             <<_:8, Rest/binary>> = B,
             {done, Rest};

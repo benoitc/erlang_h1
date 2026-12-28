@@ -47,7 +47,12 @@
     parse_response_1xx_suppresses_body/1,
     parse_enforces_max_body_size_identity/1,
     parse_enforces_max_body_size_chunked/1,
-    parse_chunked_every_split_point/1
+    parse_chunked_every_split_point/1,
+    parse_coalesced_post_under_header_block_limit/1,
+    parse_coalesced_obs_fold_under_header_block_limit/1,
+    parse_coalesced_trailers_under_header_block_limit/1,
+    parse_header_block_limit_terminated_and_dribbled/1,
+    parse_trailer_block_limit_enforced/1
 ]).
 
 all() ->
@@ -87,7 +92,12 @@ groups() ->
        parse_response_304_suppresses_body,
        parse_response_1xx_suppresses_body,
        parse_enforces_max_body_size_identity,
-       parse_enforces_max_body_size_chunked]}
+       parse_enforces_max_body_size_chunked,
+       parse_coalesced_post_under_header_block_limit,
+       parse_coalesced_obs_fold_under_header_block_limit,
+       parse_coalesced_trailers_under_header_block_limit,
+       parse_header_block_limit_terminated_and_dribbled,
+       parse_trailer_block_limit_enforced]}
     ].
 
 %% ----------------------------------------------------------------------------
@@ -468,6 +478,100 @@ parse_enforces_max_body_size_chunked(_Config) ->
     %% First 5-byte chunk is OK; second chunk pushes total past 5.
     {ok, <<"hello">>, P3} = h1_parse:execute(P2),
     ?assertMatch({error, body_too_large}, h1_parse:execute(P3)).
+
+%% A single read that coalesces small headers with a larger POST body must
+%% not fail max_header_block_size: only header bytes count toward the cap.
+parse_coalesced_post_under_header_block_limit(_Config) ->
+    Body = binary:copy(<<"b">>, 16384),
+    Wire = <<"POST /upload HTTP/1.1\r\n"
+             "Host: example.com\r\n"
+             "Content-Type: application/octet-stream\r\n"
+             "Content-Length: 16384\r\n\r\n",
+             Body/binary>>,
+    P0 = h1_parse:parser([request, {max_header_block_size, 4096}]),
+    {request, <<"POST">>, <<"/upload">>, {1, 1}, P1} = h1_parse:execute(P0, Wire),
+    P2 = drain_headers(P1),
+    {Chunks, Rest} = drain_body(P2, []),
+    ?assertEqual(Body, iolist_to_binary(Chunks)),
+    ?assertEqual(<<>>, Rest).
+
+%% Same when the request headers include obs-fold continuation lines.
+parse_coalesced_obs_fold_under_header_block_limit(_Config) ->
+    Body = binary:copy(<<"b">>, 16384),
+    Wire = <<"POST /upload HTTP/1.1\r\n"
+             "Host: example.com\r\n"
+             "X-Fold: one\r\n"
+             " two\r\n"
+             "Content-Length: 16384\r\n\r\n",
+             Body/binary>>,
+    P0 = h1_parse:parser([request, {max_header_block_size, 4096}]),
+    {request, <<"POST">>, <<"/upload">>, {1, 1}, P1} = h1_parse:execute(P0, Wire),
+    P2 = drain_headers(P1),
+    ?assertEqual(<<"one two">>,
+                 proplists:get_value(<<"x-fold">>, h1_parse:get(P2, headers))),
+    {Chunks, Rest} = drain_body(P2, []),
+    ?assertEqual(Body, iolist_to_binary(Chunks)),
+    ?assertEqual(<<>>, Rest).
+
+%% Trailers coalesced with a large pipelined request after them only count
+%% trailer bytes against max_header_block_size.
+parse_coalesced_trailers_under_header_block_limit(_Config) ->
+    NextReq = <<"POST /next HTTP/1.1\r\nHost: x\r\nContent-Length: 16384\r\n\r\n",
+                (binary:copy(<<"n">>, 16384))/binary>>,
+    Wire = <<"POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+             "Trailer: X-Sum\r\n\r\n"
+             "5\r\nhello\r\n"
+             "0\r\nX-Sum: ok\r\n\r\n",
+             NextReq/binary>>,
+    P0 = h1_parse:parser([request, {max_header_block_size, 4096}]),
+    {request, <<"POST">>, <<"/up">>, {1, 1}, P1} = h1_parse:execute(P0, Wire),
+    P2 = drain_headers(P1),
+    {Chunks, Trailers, Rest} = drain_body_with_trailers(P2, [], []),
+    ?assertEqual(<<"hello">>, iolist_to_binary(Chunks)),
+    ?assertEqual(<<"ok">>, proplists:get_value(<<"x-sum">>, Trailers)),
+    ?assertEqual(NextReq, Rest).
+
+%% Headers genuinely exceeding max_header_block_size (both terminated blocks
+%% and unterminated/dribbled lines, and obs-fold) still fail with
+%% header_block_too_large.
+parse_header_block_limit_terminated_and_dribbled(_Config) ->
+    %% Terminated headers over cap (50 headers x ~30 bytes > 512)
+    Hdrs = [<<"X-H-", (integer_to_binary(N))/binary, ": 0123456789abcdef\r\n">>
+            || N <- lists:seq(1, 50)],
+    Bin = iolist_to_binary([<<"GET / HTTP/1.1\r\nHost: x\r\n">>, Hdrs, <<"\r\n">>]),
+    ?assertEqual({error, header_block_too_large},
+                 h1_parse:parse_request(Bin, #{max_header_block_size => 512})),
+    %% Unterminated line in one shot
+    P0 = h1_parse:parser([request, {max_header_block_size, 256}]),
+    {request, _, _, _, P1} = h1_parse:execute(P0, <<"GET / HTTP/1.1\r\n">>),
+    ?assertEqual({error, header_block_too_large},
+                 h1_parse:execute(P1, binary:copy(<<"a">>, 300))),
+    %% Unterminated line dribbled in 64-byte pieces
+    P2 = h1_parse:parser([request, {max_header_block_size, 200}]),
+    {request, _, _, _, P3} = h1_parse:execute(P2, <<"GET / HTTP/1.1\r\n">>),
+    {more, P4} = h1_parse:execute(P3, binary:copy(<<"a">>, 64)),
+    {more, P5} = h1_parse:execute(P4, binary:copy(<<"a">>, 64)),
+    {more, P6} = h1_parse:execute(P5, binary:copy(<<"a">>, 64)),
+    ?assertEqual({error, header_block_too_large},
+                 h1_parse:execute(P6, binary:copy(<<"a">>, 64))),
+    %% Unterminated obs-fold line over cap
+    P7 = h1_parse:parser([request, {max_header_block_size, 128}]),
+    {request, _, _, _, P8} = h1_parse:execute(P7, <<"GET / HTTP/1.1\r\n">>),
+    ?assertEqual({error, header_block_too_large},
+                 h1_parse:execute(P8, <<"X-F: a\r\n ", (binary:copy(<<"b">>, 200))/binary>>)).
+
+%% Oversized trailer blocks are still bounded by max_header_block_size.
+parse_trailer_block_limit_enforced(_Config) ->
+    Trailers = [<<"X-T-", (integer_to_binary(N))/binary, ": 0123456789abcdef\r\n">>
+                || N <- lists:seq(1, 30)],
+    Wire = iolist_to_binary([<<"POST / HTTP/1.1\r\nHost: x\r\n"
+                               "Transfer-Encoding: chunked\r\n\r\n"
+                               "1\r\na\r\n0\r\n">>, Trailers, <<"\r\n">>]),
+    P0 = h1_parse:parser([request, {max_header_block_size, 256}]),
+    {request, _, _, _, P1} = h1_parse:execute(P0, Wire),
+    P2 = drain_headers(P1),
+    {Res, _} = drain_until_end(h1_parse:execute(P2), []),
+    ?assertEqual({error, header_block_too_large}, Res).
 
 drain_until_end({error, _} = E, Acc) -> {E, lists:reverse(Acc)};
 drain_until_end({done, _} = D, Acc)  -> {D, lists:reverse(Acc)};
