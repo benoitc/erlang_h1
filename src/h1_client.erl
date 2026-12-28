@@ -42,7 +42,9 @@ connect_host(Host) ->
 connect_tcp(Host, Port, Opts, Timeout) ->
     TcpOpts = [{active, false}, {mode, binary}, {packet, raw}],
     case gen_tcp:connect(connect_host(Host), Port, TcpOpts, Timeout) of
-        {ok, Socket} -> start_connection(Host, Socket, gen_tcp, Opts, Timeout);
+        {ok, Socket} ->
+            start_connection(host_header(Host, Port, gen_tcp), Socket, gen_tcp,
+                             Opts, Timeout);
         {error, Reason} -> {error, Reason}
     end.
 
@@ -59,7 +61,9 @@ connect_ssl(Host, Port, Opts, Timeout) ->
                ++ sni_opt(Host),
     SSLOpts = merge(Defaults, maps:get(ssl_opts, Opts, [])),
     case ssl:connect(connect_host(Host), Port, SSLOpts, Timeout) of
-        {ok, Socket} -> start_connection(Host, Socket, ssl, Opts, Timeout);
+        {ok, Socket} ->
+            start_connection(host_header(Host, Port, ssl), Socket, ssl,
+                             Opts, Timeout);
         {error, Reason} -> {error, Reason}
     end.
 
@@ -75,9 +79,9 @@ sni_opt(Host) ->
         _ -> []
     end.
 
-start_connection(Host, Socket, Transport, Opts, Timeout) ->
+start_connection(HostHeader, Socket, Transport, Opts, Timeout) ->
     ConnOpts0 = maps:without([transport, ssl_opts, connect_timeout, timeout], Opts),
-    ConnOpts = ConnOpts0#{peer_host => peer_host_bin(Host)},
+    ConnOpts = ConnOpts0#{peer_host => HostHeader},
     %% Not linked: the connection monitors us and reports every close with
     %% `{closed, Reason}', so a server closing it does not kill the caller.
     %% Without the link, each failure below must stop the connection.
@@ -115,9 +119,21 @@ activate(Pid, Timeout) ->
 transfer(gen_tcp, Socket, Pid) -> gen_tcp:controlling_process(Socket, Pid);
 transfer(ssl, Socket, Pid) -> ssl:controlling_process(Socket, Pid).
 
-%% The default `Host:' header. An IPv6 address goes in brackets
-%% (RFC 9110 §7.2, RFC 3986 §3.2.2).
-peer_host_bin(Host) ->
+%% The default `Host:' header: the authority of the target URI (RFC 9110
+%% §7.2), so the port is left out only when it is the scheme's default, 80
+%% for http and 443 for https. An IPv6 address goes in brackets (RFC 3986
+%% §3.2.2).
+host_header(Host, Port, Transport) ->
+    case {host_name(Host), default_port(Transport)} of
+        {undefined, _} -> undefined;
+        {Name, Port} -> Name;
+        {Name, _} -> <<Name/binary, ":", (integer_to_binary(Port))/binary>>
+    end.
+
+default_port(gen_tcp) -> 80;
+default_port(ssl) -> 443.
+
+host_name(Host) ->
     case connect_host(Host) of
         Name when is_list(Name) -> iolist_to_binary(Name);
         {_, _, _, _} = V4 -> iolist_to_binary(inet:ntoa(V4));
@@ -132,3 +148,18 @@ merge(Default, Override) ->
     lists:ukeymerge(1,
                     lists:ukeysort(1, Override),
                     lists:ukeysort(1, Default)).
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+host_header_test_() ->
+    [?_assertEqual(<<"example.com">>, host_header("example.com", 80, gen_tcp)),
+     ?_assertEqual(<<"example.com">>, host_header("example.com", 443, ssl)),
+     ?_assertEqual(<<"example.com:8080">>, host_header("example.com", 8080, gen_tcp)),
+     ?_assertEqual(<<"example.com:80">>, host_header("example.com", 80, ssl)),
+     ?_assertEqual(<<"example.com:443">>, host_header("example.com", 443, gen_tcp)),
+     ?_assertEqual(<<"127.0.0.1:8080">>, host_header("127.0.0.1", 8080, gen_tcp)),
+     ?_assertEqual(<<"127.0.0.1">>, host_header({127, 0, 0, 1}, 80, gen_tcp)),
+     ?_assertEqual(<<"[::1]:8443">>, host_header("::1", 8443, ssl)),
+     ?_assertEqual(<<"[::1]">>, host_header({0, 0, 0, 0, 0, 0, 0, 1}, 443, ssl))].
+-endif.

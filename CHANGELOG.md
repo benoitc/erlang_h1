@@ -15,6 +15,11 @@ follow [Semantic Versioning](https://semver.org/).
   address such as
   `"::1"` could not be connected to at all, over TCP or TLS; it now
   connects, and the default `Host` header puts it in brackets.
+- The `Host` header a client adds by default left out the port, so a
+  connection to port 8080 sent only the host name. A server or proxy that
+  picks the site from `Host` could then answer for the wrong one. The
+  header now carries the port unless it is the default one, 80 over TCP
+  or 443 over TLS.
 
 ## [0.15.0] - 2026-12-13
 
