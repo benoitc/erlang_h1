@@ -108,7 +108,7 @@ io:format("listening on ~p~n", [h1:server_port(Server)]).
 {ok, StreamId} = h1:request(Conn, <<"GET">>, <<"/get">>, []).
 ```
 
-`Host:` is auto-added from the connect hostname if omitted.
+`Host:` is auto-added from the connect host and port if omitted. The port is left out when it is the default one, 80 over TCP or 443 over TLS.
 
 ### POST with a known body
 

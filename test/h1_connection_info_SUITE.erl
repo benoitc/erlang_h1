@@ -174,14 +174,14 @@ after_close(_Config) ->
     end.
 
 %% An IP literal is never sent as the TLS server name (RFC 6066 §3), and
-%% the default Host header carries it as given.
+%% the default Host header carries it with the port (RFC 9110 §7.2).
 client_ipv4_literal(Config) ->
     Ref = start_tls_server(Config, host_handler(self())),
     try
         {Info, Host} = client_get("127.0.0.1", Ref, ssl, []),
         ?assertMatch(#{transport := ssl}, Info),
         ?assertNot(maps:is_key(sni_hostname, Info)),
-        ?assertEqual(<<"127.0.0.1">>, Host)
+        ?assertEqual(host_port(<<"127.0.0.1">>, Ref), Host)
     after
         h1:stop_server(Ref)
     end.
@@ -198,7 +198,7 @@ client_ipv6_literal(Config) ->
         try
             {Info, Host} = client_get("::1", Ref, ssl, []),
             ?assertNot(maps:is_key(sni_hostname, Info)),
-            ?assertEqual(<<"[::1]">>, Host)
+            ?assertEqual(host_port(<<"[::1]">>, Ref), Host)
         after
             h1:stop_server(Ref)
         end
@@ -212,7 +212,7 @@ client_ipv6_literal_tcp(_Config) ->
         try
             {Info, Host} = client_get("::1", Ref, tcp, []),
             ?assertEqual(#{transport => tcp}, Info),
-            ?assertEqual(<<"[::1]">>, Host)
+            ?assertEqual(host_port(<<"[::1]">>, Ref), Host)
         after
             h1:stop_server(Ref)
         end
@@ -258,6 +258,9 @@ client_get(Host, Ref, Transport, SslOpts) ->
     after
         h1:close(Conn)
     end.
+
+host_port(Name, Ref) ->
+    <<Name/binary, ":", (integer_to_binary(h1:server_port(Ref)))/binary>>.
 
 with_ipv6(Fun) ->
     case gen_tcp:listen(0, [inet6, {ip, {0,0,0,0,0,0,0,1}}]) of
