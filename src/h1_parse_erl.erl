@@ -547,8 +547,11 @@ maybe_set_te(<<"transfer-encoding">>, V, St) ->
     St#h1_parser{te = to_lower(V)};
 maybe_set_te(_, _, St) -> St.
 
-maybe_set_connection(<<"connection">>, V, St) ->
+maybe_set_connection(<<"connection">>, V, #h1_parser{connection = undefined} = St) ->
     St#h1_parser{connection = to_lower(V)};
+maybe_set_connection(<<"connection">>, V, #h1_parser{connection = Prev} = St) ->
+    Lower = to_lower(V),
+    St#h1_parser{connection = <<Prev/binary, $,, Lower/binary>>};
 maybe_set_connection(_, _, St) -> St.
 
 maybe_set_ctype(<<"content-type">>, V, St) ->

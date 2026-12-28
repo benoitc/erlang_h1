@@ -57,6 +57,10 @@
 
 -include("h1.hrl").
 
+%% Number of packets delivered per socket re-arm on auto-flow server
+%% connections, amortizing inet/ssl:setopts across keep-alive traffic.
+-define(H1_ACTIVE_N, 16).
+
 -type mode() :: client | server.
 -type stream_id() :: non_neg_integer().
 -type version() :: {non_neg_integer(), non_neg_integer()}.
@@ -140,6 +144,10 @@
     %% Timeouts.
     idle_timeout = 300000  :: timeout(),
     request_timeout = 60000 :: timeout(),
+    request_timer_armed = false :: boolean(),
+    %% Socket active mode tracked locally so `{active, N}' avoids per-packet
+    %% setopts calls and drops cleanly to passive when pausing or holding.
+    socket_active = false  :: false | once | n,
     %% Bound on the lingering-close drain (server): read and discard an
     %% unfinished request body after an early response, up to this
     %% {MaxBytes, MaxMs} budget, before closing the socket. See the
@@ -535,7 +543,7 @@ transport_of(Socket) ->
 %% --- events in state `idle' -------------------------------------------------
 
 handle_event({call, From}, activate, idle, State) ->
-    State1 = set_active_once(State),
+    State1 = arm_socket(State),
     State2 = maybe_notify_connected(State1),
     Actions = [{reply, From, ok} | idle_timeout_actions(State2)],
     {next_state, open, State2, Actions};
@@ -586,10 +594,16 @@ handle_event(cast, {release_window, StreamId}, S, State)
 
 handle_event(info, {tcp, Sock, Data}, lingering_close,
              #state{socket = Sock, transport = gen_tcp} = State) ->
-    drain_discard(Data, State);
+    drain_discard(Data, on_socket_data(State));
 handle_event(info, {ssl, Sock, Data}, lingering_close,
              #state{socket = Sock, transport = ssl} = State) ->
-    drain_discard(Data, State);
+    drain_discard(Data, on_socket_data(State));
+handle_event(info, {tcp_passive, Sock}, lingering_close,
+             #state{socket = Sock, transport = gen_tcp} = State) ->
+    {keep_state, arm_linger_socket(State#state{socket_active = false})};
+handle_event(info, {ssl_passive, Sock}, lingering_close,
+             #state{socket = Sock, transport = ssl} = State) ->
+    {keep_state, arm_linger_socket(State#state{socket_active = false})};
 handle_event(info, {tcp_closed, Sock}, lingering_close,
              #state{socket = Sock} = State) ->
     {stop, State#state.close_reason, State};
@@ -614,8 +628,8 @@ handle_event(internal, resume_input, open, #state{held = Held} = State)
   when is_binary(Held) ->
     State1 = State#state{held = undefined},
     case Held of
-        %% Nothing held: the socket is still armed.
-        <<>> -> {keep_state, State1};
+        %% Nothing held: ensure the socket is armed (no-op if already active).
+        <<>> -> {keep_state, rearm(State1)};
         _ -> handle_socket_data(Held, State1)
     end;
 handle_event(internal, resume_input, _S, _State) ->
@@ -625,10 +639,16 @@ handle_event(internal, resume_input, _S, _State) ->
 
 handle_event(info, {tcp, Sock, Data},
              _S, #state{socket = Sock, transport = gen_tcp} = State) ->
-    handle_socket_data(Data, State);
+    handle_socket_data(Data, on_socket_data(State));
 handle_event(info, {ssl, Sock, Data},
              _S, #state{socket = Sock, transport = ssl} = State) ->
-    handle_socket_data(Data, State);
+    handle_socket_data(Data, on_socket_data(State));
+handle_event(info, {tcp_passive, Sock},
+             _S, #state{socket = Sock, transport = gen_tcp} = State) ->
+    {keep_state, handle_socket_passive(State#state{socket_active = false})};
+handle_event(info, {ssl_passive, Sock},
+             _S, #state{socket = Sock, transport = ssl} = State) ->
+    {keep_state, handle_socket_passive(State#state{socket_active = false})};
 handle_event(info, {tcp_closed, Sock}, _S, #state{socket = Sock} = State) ->
     handle_socket_closed(State, peer_closed);
 handle_event(info, {ssl_closed, Sock}, _S, #state{socket = Sock} = State) ->
@@ -834,29 +854,71 @@ code_change(_OldVsn, State, Data, _Extra) ->
 %% shuts down promptly instead of stalling until idle_timeout.
 set_active_once(#state{socket = S, transport = gen_tcp} = St) ->
     case inet:setopts(S, [{active, once}]) of
-        ok -> St;
-        {error, _} -> self() ! {tcp_closed, S}, St
+        ok -> St#state{socket_active = once};
+        {error, _} -> self() ! {tcp_closed, S}, St#state{socket_active = false}
     end;
 set_active_once(#state{socket = S, transport = ssl} = St) ->
     case ssl:setopts(S, [{active, once}]) of
-        ok -> St;
-        {error, _} -> self() ! {ssl_closed, S}, St
+        ok -> St#state{socket_active = once};
+        {error, _} -> self() ! {ssl_closed, S}, St#state{socket_active = false}
     end.
 
-%% Re-arm the socket after parsing, unless the request body being read has
-%% filled the receive window (`flow_control => manual'). The socket is then
-%% left passive, so the kernel buffers fill and TCP holds the client back;
-%% consume/3 or release_window/2 resumes reading. Only the parse path goes
-%% through here: the discard and lingering-close drains re-arm directly, so
-%% the window never stalls them.
-rearm(#state{held = Held} = St) when is_binary(Held), Held =/= <<>> ->
+set_active_n(#state{socket = S, transport = gen_tcp} = St) ->
+    case inet:setopts(S, [{active, ?H1_ACTIVE_N}]) of
+        ok -> St#state{socket_active = n};
+        {error, _} -> self() ! {tcp_closed, S}, St#state{socket_active = false}
+    end;
+set_active_n(#state{socket = S, transport = ssl} = St) ->
+    case ssl:setopts(S, [{active, ?H1_ACTIVE_N}]) of
+        ok -> St#state{socket_active = n};
+        {error, _} -> self() ! {ssl_closed, S}, St#state{socket_active = false}
+    end.
+
+%% Use `{active, ?H1_ACTIVE_N}' on auto-flow server connections to avoid a
+%% setopts call per packet. Connections with `flow_control => manual' (and
+%% client connections, where any request may opt into `manual') keep
+%% `{active, once}' so queued unread bytes remain strictly bounded by
+%% `recv_window + 1 socket read'.
+arm_socket(#state{socket_active = n} = St) ->
     St;
+arm_socket(#state{socket_active = once} = St) ->
+    St;
+arm_socket(#state{mode = server, flow_control = auto} = St) ->
+    set_active_n(St);
+arm_socket(St) ->
+    set_active_once(St).
+
+on_socket_data(#state{socket_active = once} = St) ->
+    St#state{socket_active = false};
+on_socket_data(St) ->
+    St.
+
+handle_socket_passive(#state{upgrade_pending = true} = St) ->
+    St;
+handle_socket_passive(#state{mode = server, reading = discard,
+                             discarded = D, drain_budget = Budget} = St) ->
+    case discard_limit(Budget) of
+        Max when Max =:= infinity; D < Max -> arm_socket(St);
+        _ -> St
+    end;
+handle_socket_passive(St) ->
+    rearm(St).
+
+%% Re-arm the socket after parsing, unless the request body being read has
+%% filled the receive window (`flow_control => manual') or pipelined input
+%% is already held behind an unfinished response. The socket is then left
+%% passive, so the kernel buffers fill and TCP holds the client back;
+%% consume/3, release_window/2 or resume_input resumes reading. Only the
+%% parse path goes through here: the discard and lingering-close drains
+%% re-arm directly, so the window never stalls them.
+rearm(#state{held = Held} = St) when is_binary(Held), Held =/= <<>> ->
+    set_active_false(St);
 rearm(#state{recv_flow = auto} = St) ->
-    set_active_once(St);
+    arm_socket(St);
 rearm(St) ->
     case window_full(St) of
-        true  -> St#state{recv_paused = true};
-        false -> set_active_once(St#state{recv_paused = false})
+        true  -> set_active_false(St#state{recv_paused = true});
+        false -> arm_socket(St#state{recv_paused = false})
     end.
 
 window_full(#state{recv_flow = manual, reading = parse,
@@ -872,7 +934,7 @@ maybe_resume(#state{held = Held} = St) when is_binary(Held), Held =/= <<>> ->
 maybe_resume(#state{recv_paused = true} = St) ->
     case window_full(St) of
         true  -> St;
-        false -> set_active_once(St#state{recv_paused = false})
+        false -> arm_socket(St#state{recv_paused = false})
     end;
 maybe_resume(St) ->
     St.
@@ -969,9 +1031,23 @@ handler_down(Ref, #state{streams = Streams} = St) ->
             St
     end.
 
-set_active_false(St) ->
+set_active_false(#state{socket_active = false} = St) ->
+    St;
+set_active_false(#state{socket = S, transport = T} = St) ->
     _ = set_passive(St),
-    St.
+    flush_passive(T, S),
+    St#state{socket_active = false}.
+
+%% Drain any `{tcp_passive, S}' / `{ssl_passive, S}' already queued before
+%% `set_passive/1' returned so a subsequent re-arm cannot double-credit.
+flush_passive(gen_tcp, S) ->
+    receive {tcp_passive, S} -> flush_passive(gen_tcp, S)
+    after 0 -> ok
+    end;
+flush_passive(ssl, S) ->
+    receive {ssl_passive, S} -> flush_passive(ssl, S)
+    after 0 -> ok
+    end.
 
 set_passive(#state{socket = S, transport = gen_tcp}) ->
     inet:setopts(S, [{active, false}]);
@@ -1043,23 +1119,31 @@ notify(Owner, Event, Conn) ->
     ok.
 
 %% Generic gen_statem timeouts. Re-emitting `{{timeout, Name}, Time, _}'
-%% cancels and re-arms; `infinity' cancels without re-arming.
+%% cancels and re-arms; `infinity' cancels without re-arming. Track
+%% `request_timer_armed' so single-packet keep-alive requests do not emit a
+%% redundant cancel action on every turn when no request timer was armed.
 idle_timeout_actions(#state{idle_timeout = infinity}) ->
-    [{{timeout, idle}, infinity, idle}];
+    [];
 idle_timeout_actions(#state{idle_timeout = Ms}) when is_integer(Ms), Ms > 0 ->
     [{{timeout, idle}, Ms, idle}];
 idle_timeout_actions(_) ->
-    [{{timeout, idle}, infinity, idle}].
+    [].
 
-request_timeout_actions(#state{request_timeout = infinity}) ->
-    [{{timeout, request}, infinity, request}];
-request_timeout_actions(#state{request_timeout = Ms}) when is_integer(Ms), Ms > 0 ->
-    [{{timeout, request}, Ms, request}];
-request_timeout_actions(_) ->
-    [{{timeout, request}, infinity, request}].
+arm_request_timeout(#state{request_timeout = Ms} = St)
+  when is_integer(Ms), Ms > 0 ->
+    {St#state{request_timer_armed = true},
+     [{{timeout, request}, Ms, request}]};
+arm_request_timeout(#state{request_timer_armed = true} = St) ->
+    {St#state{request_timer_armed = false},
+     [{{timeout, request}, infinity, request}]};
+arm_request_timeout(St) ->
+    {St, []}.
 
-clear_request_timeout() ->
-    [{{timeout, request}, infinity, request}].
+clear_request_timeout(#state{request_timer_armed = true} = St) ->
+    {St#state{request_timer_armed = false},
+     [{{timeout, request}, infinity, request}]};
+clear_request_timeout(St) ->
+    {St, []}.
 
 %% ----------------------------------------------------------------------------
 %% Parser drive
@@ -1071,8 +1155,12 @@ handle_socket_data(Data, #state{mode = server, held = Held} = State)
   when is_binary(Held) ->
     %% Waiting for the response to the request before: keep this input
     %% for later and stop reading.
-    {keep_state, State#state{held = <<Held/binary, Data/binary>>},
-     idle_timeout_actions(State)};
+    State1 = State#state{held = <<Held/binary, Data/binary>>},
+    State2 = case State1#state.held of
+        <<>> -> State1;
+        _    -> set_active_false(State1)
+    end,
+    {keep_state, State2, idle_timeout_actions(State2)};
 handle_socket_data(Data, #state{parser = P, mode = Mode} = State) ->
     case drive_parser(h1_parse_erl:execute(P, Data), State, Mode) of
         {ok, #state{upgrade_pending = true} = State1} ->
@@ -1088,9 +1176,9 @@ handle_socket_data(Data, #state{parser = P, mode = Mode} = State) ->
                     %% been read.
                     {stop, normal, State1};
                 false ->
-                    Actions = idle_timeout_actions(State1)
-                              ++ request_timer_actions(State1),
-                    {keep_state, rearm(State1), Actions}
+                    {State2, ReqActions} = request_timer_actions(State1),
+                    Actions = idle_timeout_actions(State2) ++ ReqActions,
+                    {keep_state, rearm(State2), Actions}
             end;
         {upgrade_client, Stream, NewParser, State1} ->
             complete_client_upgrade(Stream, NewParser, State1);
@@ -1149,16 +1237,16 @@ send_error_response(Reason, State) ->
     _ = sock_send(State, Wire),
     State#state{close_after = true, current_stream = undefined}.
 
-%% Re-arm request timer if a request is in flight, cancel otherwise.
+%% Re-arm request timer if a request is in flight, cancel if armed otherwise.
 request_timer_actions(#state{mode = client, pending = Q} = State) ->
     case queue:is_empty(Q) of
-        true  -> clear_request_timeout();
-        false -> request_timeout_actions(State)
+        true  -> clear_request_timeout(State);
+        false -> arm_request_timeout(State)
     end;
-request_timer_actions(#state{mode = server, current_stream = undefined}) ->
-    clear_request_timeout();
+request_timer_actions(#state{mode = server, current_stream = undefined} = State) ->
+    clear_request_timeout(State);
 request_timer_actions(#state{mode = server} = State) ->
-    request_timeout_actions(State).
+    arm_request_timeout(State).
 
 drive_parser({more, P}, State, _Mode) ->
     {ok, State#state{parser = P}};
@@ -1301,7 +1389,8 @@ on_headers_complete(#state{mode = client, current_stream = Id} = State, client) 
             State1 = put_stream(refuse_upgrade(Stream1, Status, Headers), State),
             _ = emit_to_owner_or_handler_lookup(Id,
                 {response, Id, Status, Headers}, State1),
-            State2 = apply_peer_connection_policy(State1, Headers,
+            ConnHdr = h1_parse_erl:get(State1#state.parser, connection),
+            State2 = apply_peer_connection_policy(State1, ConnHdr,
                         Stream1#stream.version),
             {continue, State2}
     end.
@@ -1317,7 +1406,8 @@ refuse_upgrade(#stream{upgrade_from = From} = Stream, Status, Headers) ->
     Stream#stream{upgrade_from = undefined}.
 
 on_request_headers_complete(Stream1, Headers, State, Id) ->
-    case detect_upgrade(Stream1, State#state.parser, Headers) of
+    Parser = State#state.parser,
+    case detect_upgrade(Stream1, Parser) of
         {upgrade, Proto} ->
             Stream2 = Stream1#stream{state = half_closed_remote},
             State1 = put_stream(Stream2, State#state{upgrade_pending = true}),
@@ -1326,13 +1416,14 @@ on_request_headers_complete(Stream1, Headers, State, Id) ->
                     Stream1#stream.path, Headers}, self()),
             {pause, State1};
         no_upgrade ->
-            Expect = h1_parse_erl:get(State#state.parser, expect),
+            Expect = h1_parse_erl:get(Parser, expect),
             HasExpect = Expect =:= <<"100-continue">>,
             Stream2 = Stream1#stream{expect_continue = HasExpect},
             State1 = put_stream(Stream2, State),
             %% Resolve keep-alive/close policy before handing the request
             %% to the owner so the handler observes a consistent state.
-            State2 = apply_request_close_policy(State1, Id, Headers,
+            ConnHdr = h1_parse_erl:get(Parser, connection),
+            State2 = apply_request_close_policy(State1, Id, ConnHdr,
                         Stream1#stream.version),
             notify(State2#state.owner,
                    {request, Id, Stream1#stream.method,
@@ -1341,7 +1432,7 @@ on_request_headers_complete(Stream1, Headers, State, Id) ->
     end.
 
 missing_host_on_http_1_1(#stream{version = {1, 1}}, Headers) ->
-    lookup_ci(<<"host">>, Headers) =:= undefined;
+    not lists:keymember(<<"host">>, 1, Headers);
 missing_host_on_http_1_1(_, _) ->
     false.
 
@@ -1366,29 +1457,19 @@ send_400_missing_host(#stream{id = Id} = Stream, State) ->
 %% the field is dropped from the headers the handler sees so that it cannot
 %% act on it (`accept_upgrade/3' then answers `no_upgrade_header').
 ignore_http_1_0_upgrade(#stream{version = ?HTTP_1_0}, Headers) ->
-    [H || {N, _} = H <- Headers, h1_parse_erl:to_lower(N) =/= <<"upgrade">>];
+    [H || {N, _} = H <- Headers, N =/= <<"upgrade">>];
 ignore_http_1_0_upgrade(_Stream, Headers) ->
     Headers.
 
-detect_upgrade(#stream{version = ?HTTP_1_0}, _Parser, _Headers) ->
+detect_upgrade(#stream{version = ?HTTP_1_0}, _Parser) ->
     no_upgrade;
-detect_upgrade(_Stream, Parser, Headers) ->
-    Upgrade = h1_parse_erl:get(Parser, upgrade),
-    Conn = h1_parse_erl:get(Parser, connection),
-    case {Upgrade, has_token(Conn, <<"upgrade">>)} of
-        {U, true} when is_binary(U) -> {upgrade, U};
-        _ -> detect_upgrade_from_headers(Headers)
-    end.
-
-detect_upgrade_from_headers(Headers) ->
-    case {lookup_ci(<<"upgrade">>, Headers), lookup_ci(<<"connection">>, Headers)} of
-        {undefined, _} -> no_upgrade;
-        {Upgrade, Conn} ->
-            case has_token(case is_binary(Conn) of
-                              true  -> h1_parse_erl:to_lower(Conn);
-                              false -> undefined
-                          end, <<"upgrade">>) of
-                true -> {upgrade, h1_parse_erl:to_lower(Upgrade)};
+detect_upgrade(_Stream, Parser) ->
+    case h1_parse_erl:get(Parser, upgrade) of
+        undefined ->
+            no_upgrade;
+        U when is_binary(U) ->
+            case has_token(h1_parse_erl:get(Parser, connection), <<"upgrade">>) of
+                true  -> {upgrade, U};
                 false -> no_upgrade
             end
     end.
@@ -1404,40 +1485,49 @@ lookup_ci(Lower, Headers) ->
     end.
 
 has_token(undefined, _) -> false;
+has_token(Token, Token) -> true;
 has_token(Header, Token) ->
-    Parts = [h1_parse_erl:trim(P)
-             || P <- binary:split(Header, <<",">>, [global])],
-    lists:member(Token, Parts).
+    case binary:match(Header, <<",">>) of
+        nomatch ->
+            h1_parse_erl:trim(Header) =:= Token;
+        _ ->
+            Parts = [h1_parse_erl:trim(P)
+                     || P <- binary:split(Header, <<",">>, [global])],
+            lists:member(Token, Parts)
+    end.
 
-apply_peer_connection_policy(State, Headers, Version) ->
-    Close = peer_asks_close(Headers, Version),
+apply_peer_connection_policy(State, ConnHdr, Version) ->
+    Close = peer_asks_close(ConnHdr, Version),
     State#state{keepalive = not Close,
                 close_after = State#state.close_after orelse Close}.
 
 %% Server: a request asking to close makes its own response the last one
 %% (RFC 9112 §9.6). Responses to earlier pipelined requests keep the
 %% connection open; requests after it are not processed.
-apply_request_close_policy(State, Id, Headers, Version) ->
-    case peer_asks_close(Headers, Version) of
+apply_request_close_policy(State, Id, ConnHdr, Version) ->
+    case peer_asks_close(ConnHdr, Version) of
         true ->
             State#state{keepalive = false, close_at = lower_close_at(Id + 1, State)};
         false ->
             State
     end.
 
-peer_asks_close(Headers, Version) ->
-    case lookup_ci(<<"connection">>, Headers) of
-        undefined -> Version =:= ?HTTP_1_0;
-        Conn ->
-            Lowered = h1_parse_erl:to_lower(Conn),
-            case has_token(Lowered, <<"close">>) of
-                true -> true;
-                false ->
-                    case Version of
-                        ?HTTP_1_1 -> false;
-                        ?HTTP_1_0 -> not has_token(Lowered, <<"keep-alive">>);
-                        _ -> true
-                    end
+peer_asks_close(undefined, Version) ->
+    Version =:= ?HTTP_1_0;
+peer_asks_close(<<"close">>, _Version) ->
+    true;
+peer_asks_close(<<"keep-alive">>, ?HTTP_1_1) ->
+    false;
+peer_asks_close(<<"keep-alive">>, ?HTTP_1_0) ->
+    false;
+peer_asks_close(Conn, Version) ->
+    case has_token(Conn, <<"close">>) of
+        true -> true;
+        false ->
+            case Version of
+                ?HTTP_1_1 -> false;
+                ?HTTP_1_0 -> not has_token(Conn, <<"keep-alive">>);
+                _ -> true
             end
     end.
 
@@ -1726,9 +1816,9 @@ handle_send_request_ok(From, Method, Path, Headers, Opts, State) ->
                 1 -> State1#state{parser = reset_parser(State1)};
                 _ -> State1
             end,
-            Actions = [{reply, From, {ok, Id}}
-                       | request_timeout_actions(State2)],
-            {keep_state, State2, Actions};
+            {State3, ReqActions} = arm_request_timeout(State2),
+            Actions = [{reply, From, {ok, Id}} | ReqActions],
+            {keep_state, State3, Actions};
         {error, R} ->
             {keep_state_and_data, [{reply, From, {error, R}}]}
     end.
@@ -1930,7 +2020,8 @@ server_cancel(From, StreamId, #state{streams = Streams} = State) ->
             end,
             State2 = State1#state{streams = maps:remove(StreamId, Streams),
                                   current_stream = Current},
-            {keep_state, State2, [Reply | clear_request_timeout()]}
+            {State3, ReqActions} = clear_request_timeout(State2),
+            {keep_state, State3, [Reply | ReqActions]}
     end.
 
 %% A cancelled stream with no earlier response owed: close now. No more is
@@ -2059,10 +2150,10 @@ discard_input(Data, #state{discarded = D} = State) ->
     State1 = State#state{unread = true, discarded = D1},
     case discard_limit(State1#state.drain_budget) of
         Max when Max =:= infinity; D1 < Max ->
-            {keep_state, set_active_once(State1)};
+            {keep_state, arm_socket(State1)};
         _ ->
             %% Over budget: stop reading and let the kernel push back.
-            {keep_state, State1}
+            {keep_state, set_active_false(State1)}
     end.
 
 discard_limit({MaxBytes, _MaxMs}) -> MaxBytes;
@@ -2079,18 +2170,28 @@ enter_lingering_close(ReplyActions, disabled, State) ->
     {stop_and_reply, State#state.close_reason, ReplyActions, State};
 enter_lingering_close(ReplyActions, {MaxBytes, MaxMs}, State) ->
     _ = sock_shutdown_write(State),
-    State1 = set_active_once(State#state{drain_left = MaxBytes}),
-    Actions = ReplyActions
-              ++ [{{timeout, idle}, infinity, idle},
-                  {{timeout, request}, infinity, request},
-                  {{timeout, linger}, MaxMs, linger}],
+    {State0, ReqActions} = clear_request_timeout(State),
+    State1 = arm_linger_socket(State0#state{drain_left = MaxBytes}),
+    IdleActions = case State1#state.idle_timeout of
+        infinity -> [];
+        _ -> [{{timeout, idle}, infinity, idle}]
+    end,
+    Actions = ReplyActions ++ IdleActions ++ ReqActions
+              ++ [{{timeout, linger}, MaxMs, linger}],
     {next_state, lingering_close, State1, Actions}.
+
+arm_linger_socket(#state{drain_left = infinity, socket_active = false} = St) ->
+    set_active_n(St);
+arm_linger_socket(#state{drain_left = infinity} = St) ->
+    St;
+arm_linger_socket(St) ->
+    set_active_once(set_active_false(St)).
 
 %% Discard one inbound chunk during lingering close, debiting the byte budget.
 %% When the budget is spent we stop (close) rather than keep reading; with an
 %% `infinity' budget we only ever stop on the peer's FIN or the linger timer.
 drain_discard(_Data, #state{drain_left = infinity} = State) ->
-    {keep_state, set_active_once(State)};
+    {keep_state, arm_linger_socket(State)};
 drain_discard(Data, #state{drain_left = Left} = State) ->
     case Left - byte_size(Data) of
         Remaining when Remaining > 0 ->
@@ -2571,8 +2672,10 @@ closed_event(ssl, Socket)     -> {ssl_closed, Socket}.
 %% The socket is passive and no handover happened. Read again, or a peer that
 %% leaves goes unnoticed. The write failed, so no tunnel is coming: a pending
 %% upgrade is over too, and any bytes still queued go through the parser.
-handover_failed(From, Reason, State) ->
-    State1 = rearm(State#state{upgrade_pending = false}),
+handover_failed(From, Reason, #state{transport = T, socket = S} = State) ->
+    flush_passive(T, S),
+    State1 = rearm(State#state{upgrade_pending = false,
+                               socket_active = false}),
     {keep_state, State1, [{reply, From, {error, Reason}}]}.
 
 %% ----------------------------------------------------------------------------
