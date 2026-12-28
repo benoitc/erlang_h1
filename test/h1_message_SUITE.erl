@@ -25,7 +25,9 @@
     encode_rejects_method_with_crlf/1,
     encode_rejects_path_with_crlf/1,
     encode_rejects_reason_with_control_chars/1,
-    status_text_coverage/1
+    status_text_coverage/1,
+    fast_path_status_lines/1,
+    header_value_validation_boundaries/1
 ]).
 
 all() ->
@@ -38,7 +40,9 @@ all() ->
      encode_rejects_method_with_crlf,
      encode_rejects_path_with_crlf,
      encode_rejects_reason_with_control_chars,
-     status_text_coverage].
+     status_text_coverage,
+     fast_path_status_lines,
+     header_value_validation_boundaries].
 
 encode_request_line(_Config) ->
     ?assertEqual(<<"GET / HTTP/1.1\r\n">>,
@@ -153,6 +157,41 @@ status_text_coverage(_Config) ->
     ?assertEqual(<<"Not Found">>, h1_message:status_text(404)),
     ?assertEqual(<<"Upgrade Required">>, h1_message:status_text(426)),
     ?assertEqual(<<"Unknown">>, h1_message:status_text(999)).
+
+fast_path_status_lines(_Config) ->
+    Fast = [200, 201, 204, 304, 400, 401, 403, 404, 413, 500, 503],
+    lists:foreach(
+        fun(Code) ->
+            Expected = iolist_to_binary(
+                [<<"HTTP/1.1 ">>, integer_to_binary(Code), $\s,
+                 h1_message:status_text(Code), <<"\r\n">>]),
+            ?assertEqual(Expected, h1_message:status_line(Code, ?HTTP_1_1)),
+            Expected10 = iolist_to_binary(
+                [<<"HTTP/1.0 ">>, integer_to_binary(Code), $\s,
+                 h1_message:status_text(Code), <<"\r\n">>]),
+            ?assertEqual(Expected10,
+                         iolist_to_binary(h1_message:status_line(Code, ?HTTP_1_0)))
+        end,
+        Fast).
+
+header_value_validation_boundaries(_Config) ->
+    Short = binary:copy(<<"a">>, 64),
+    Long = binary:copy(<<"a">>, 65),
+    VeryLong = binary:copy(<<"b">>, 512),
+    ?assert(h1_message:is_valid_header_value(<<>>)),
+    ?assert(h1_message:is_valid_header_value(Short)),
+    ?assert(h1_message:is_valid_header_value(Long)),
+    ?assert(h1_message:is_valid_header_value(VeryLong)),
+    ?assert(h1_message:is_valid_header_value([<<"text/plain">>, <<"; charset=utf-8">>])),
+    ?assertNot(h1_message:is_valid_header_value(<<"\r">>)),
+    ?assertNot(h1_message:is_valid_header_value(<<"\n">>)),
+    ?assertNot(h1_message:is_valid_header_value(<<Short/binary, "\r">>)),
+    ?assertNot(h1_message:is_valid_header_value(<<Short/binary, "\n">>)),
+    ?assertNot(h1_message:is_valid_header_value(<<"a\rb">>)),
+    ?assertNot(h1_message:is_valid_header_value(<<"a\nb">>)),
+    ?assertNot(h1_message:is_valid_header_value(<<VeryLong/binary, "\r", VeryLong/binary>>)),
+    ?assertNot(h1_message:is_valid_header_value(<<VeryLong/binary, "\n", VeryLong/binary>>)),
+    ?assertNot(h1_message:is_valid_header_value([<<"ok">>, $\n, <<"bad">>])).
 
 %% helpers
 drain_headers(P) ->
