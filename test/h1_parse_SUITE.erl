@@ -52,7 +52,8 @@
     parse_coalesced_obs_fold_under_header_block_limit/1,
     parse_coalesced_trailers_under_header_block_limit/1,
     parse_header_block_limit_terminated_and_dribbled/1,
-    parse_trailer_block_limit_enforced/1
+    parse_trailer_block_limit_enforced/1,
+    parse_method_and_uri_size_boundaries/1
 ]).
 
 all() ->
@@ -97,7 +98,8 @@ groups() ->
        parse_coalesced_obs_fold_under_header_block_limit,
        parse_coalesced_trailers_under_header_block_limit,
        parse_header_block_limit_terminated_and_dribbled,
-       parse_trailer_block_limit_enforced]}
+       parse_trailer_block_limit_enforced,
+       parse_method_and_uri_size_boundaries]}
     ].
 
 %% ----------------------------------------------------------------------------
@@ -572,6 +574,39 @@ parse_trailer_block_limit_enforced(_Config) ->
     P2 = drain_headers(P1),
     {Res, _} = drain_until_end(h1_parse:execute(P2), []),
     ?assertEqual({error, header_block_too_large}, Res).
+
+%% Exact boundaries on H1_MAX_METHOD_SIZE, H1_MAX_URI_SIZE, and
+%% max_request_line_size hold verbatim after binary:part/3 slicing.
+parse_method_and_uri_size_boundaries(_Config) ->
+    MaxM = binary:copy(<<"M">>, ?H1_MAX_METHOD_SIZE),
+    {ok, MaxM, <<"/">>, <<>>, {1, 1}, _, <<>>} =
+        h1_parse:parse_request(<<MaxM/binary, " / HTTP/1.1\r\nHost: x\r\n\r\n">>),
+    OverM = binary:copy(<<"M">>, ?H1_MAX_METHOD_SIZE + 1),
+    ?assertEqual({error, method_too_long},
+                 h1_parse:parse_request(<<OverM/binary, " / HTTP/1.1\r\nHost: x\r\n\r\n">>)),
+    MaxU = <<$/, (binary:copy(<<"u">>, ?H1_MAX_URI_SIZE - 1))/binary>>,
+    {ok, <<"GET">>, MaxU, <<>>, {1, 1}, _, <<>>} =
+        h1_parse:parse_request(<<"GET ", MaxU/binary, " HTTP/1.1\r\nHost: x\r\n\r\n">>,
+                               #{max_request_line_size => infinity}),
+    OverU = <<$/, (binary:copy(<<"u">>, ?H1_MAX_URI_SIZE))/binary>>,
+    ?assertEqual({error, uri_too_long},
+                 h1_parse:parse_request(<<"GET ", OverU/binary, " HTTP/1.1\r\nHost: x\r\n\r\n">>,
+                                        #{max_request_line_size => infinity})),
+    %% Request line cap: method (3) + URI (20) + 10 = 33
+    Uri20 = <<$/, (binary:copy(<<"p">>, 19))/binary>>,
+    {ok, <<"GET">>, Uri20, <<>>, {1, 1}, _, <<>>} =
+        h1_parse:parse_request(<<"GET ", Uri20/binary, " HTTP/1.1\r\nHost: x\r\n\r\n">>,
+                               #{max_request_line_size => 33}),
+    ?assertEqual({error, request_line_too_long},
+                 h1_parse:parse_request(<<"GET ", Uri20/binary, " HTTP/1.1\r\nHost: x\r\n\r\n">>,
+                                        #{max_request_line_size => 32})),
+    %% Malformed method/URI edge cases
+    ?assertEqual({error, invalid_method},
+                 h1_parse:parse_request(<<" / HTTP/1.1\r\nHost: x\r\n\r\n">>)),
+    ?assertEqual({error, bad_request},
+                 h1_parse:parse_request(<<"GET\r\n\r\n">>)),
+    ?assertEqual({error, bad_request},
+                 h1_parse:parse_request(<<"GET /foo\rbar HTTP/1.1\r\nHost: x\r\n\r\n">>)).
 
 drain_until_end({error, _} = E, Acc) -> {E, lists:reverse(Acc)};
 drain_until_end({done, _} = D, Acc)  -> {D, lists:reverse(Acc)};

@@ -229,36 +229,35 @@ match_eol(<<>>, _) -> nomatch.
 %% --- request line -----------------------------------------------------------
 
 parse_request_line(#h1_parser{buffer = B} = St) ->
-    parse_method(B, St, <<>>).
+    parse_method(B, B, 0, St).
 
-parse_method(<<>>, _St, _Acc) -> {error, bad_request};
-parse_method(<<$\r, _/binary>>, _St, _Acc) -> {error, bad_request};
-parse_method(<<$\s, Rest/binary>>, St, Acc) when byte_size(Acc) > 0 ->
-    parse_uri(Rest, St, Acc);
-parse_method(<<C, Rest/binary>>, St, Acc) when C > 32, C < 127, C =/= $: ->
-    Acc2 = <<Acc/binary, C>>,
-    case byte_size(Acc2) > ?H1_MAX_METHOD_SIZE of
-        true -> {error, method_too_long};
-        false -> parse_method(Rest, St, Acc2)
-    end;
-parse_method(_, _St, _Acc) ->
+parse_method(<<>>, _Orig, _Len, _St) -> {error, bad_request};
+parse_method(<<$\r, _/binary>>, _Orig, _Len, _St) -> {error, bad_request};
+parse_method(<<$\s, Rest/binary>>, Orig, Len, St) when Len > 0 ->
+    parse_uri(Rest, St, binary:part(Orig, 0, Len));
+parse_method(<<C, _/binary>>, _Orig, Len, _St)
+  when C > 32, C < 127, C =/= $:, Len >= ?H1_MAX_METHOD_SIZE ->
+    {error, method_too_long};
+parse_method(<<C, Rest/binary>>, Orig, Len, St)
+  when C > 32, C < 127, C =/= $: ->
+    parse_method(Rest, Orig, Len + 1, St);
+parse_method(_, _Orig, _Len, _St) ->
     {error, invalid_method}.
 
 parse_uri(<<$\r, _/binary>>, _St, _M) -> {error, bad_request};
 parse_uri(<<"* ", Rest/binary>>, St, Method) ->
     parse_version(Rest, St, Method, <<"*">>);
-parse_uri(Bin, St, Method) -> parse_uri_path(Bin, St, Method, <<>>).
+parse_uri(Bin, St, Method) ->
+    parse_uri_path(Bin, Bin, 0, St, Method).
 
-parse_uri_path(<<>>, _St, _M, _Acc) -> {error, bad_request};
-parse_uri_path(<<$\r, _/binary>>, _St, _M, _Acc) -> {error, bad_request};
-parse_uri_path(<<$\s, Rest/binary>>, St, Method, Acc) when byte_size(Acc) > 0 ->
-    parse_version(Rest, St, Method, Acc);
-parse_uri_path(<<C, Rest/binary>>, St, Method, Acc) ->
-    Acc2 = <<Acc/binary, C>>,
-    case byte_size(Acc2) > ?H1_MAX_URI_SIZE of
-        true -> {error, uri_too_long};
-        false -> parse_uri_path(Rest, St, Method, Acc2)
-    end.
+parse_uri_path(<<>>, _Orig, _Len, _St, _M) -> {error, bad_request};
+parse_uri_path(<<$\r, _/binary>>, _Orig, _Len, _St, _M) -> {error, bad_request};
+parse_uri_path(<<$\s, Rest/binary>>, Orig, Len, St, Method) when Len > 0 ->
+    parse_version(Rest, St, Method, binary:part(Orig, 0, Len));
+parse_uri_path(<<_, _/binary>>, _Orig, Len, _St, _M) when Len >= ?H1_MAX_URI_SIZE ->
+    {error, uri_too_long};
+parse_uri_path(<<_, Rest/binary>>, Orig, Len, St, Method) ->
+    parse_uri_path(Rest, Orig, Len + 1, St, Method).
 
 parse_version(<<"HTTP/", Hi, ".", Lo, Rest0/binary>>, St, Method, URI)
     when Hi >= $0, Hi =< $9, Lo >= $0, Lo =< $9 ->
@@ -404,13 +403,14 @@ dispatch_header_line(Line, <<$\t, _/binary>> = Rest, St) ->
 dispatch_header_line(Line, Rest, St) ->
     case split_header(Line) of
         {ok, Key0, Value} ->
-            ValidName = valid_header_name(Key0),
-            case {ValidName, byte_size(Key0), byte_size(Value)} of
-                {true, KN, _} when KN > (St#h1_parser.max_header_name_size) ->
+            MaxName = St#h1_parser.max_header_name_size,
+            MaxVal = St#h1_parser.max_header_value_size,
+            if
+                byte_size(Key0) > MaxName ->
                     {error, header_name_too_long};
-                {true, _, VN} when VN > (St#h1_parser.max_header_value_size) ->
+                byte_size(Value) > MaxVal ->
                     {error, header_value_too_long};
-                {true, _, _} ->
+                true ->
                     %% Normalize to lowercase so callers can do simple
                     %% proplists lookups and the event shape matches h2
                     %% (which requires lowercase header names on the wire).
@@ -419,9 +419,7 @@ dispatch_header_line(Line, Rest, St) ->
                                         St#h1_parser{buffer = Rest,
                                                      header_count =
                                                          St#h1_parser.header_count + 1}),
-                    {header, {Key, Value}, St1};
-                {false, _, _} ->
-                    {error, invalid_header_name}
+                    {header, {Key, Value}, St1}
             end;
         {error, R} ->
             {error, R}
@@ -1037,7 +1035,14 @@ parse_trailers_loop(Data, Acc) ->
 
 -spec to_lower(binary()) -> binary().
 to_lower(Bin) when is_binary(Bin) ->
-    << <<(to_lower_char(C))>> || <<C>> <= Bin >>.
+    case has_upper(Bin) of
+        false -> Bin;
+        true  -> << <<(to_lower_char(C))>> || <<C>> <= Bin >>
+    end.
+
+has_upper(<<>>) -> false;
+has_upper(<<C, _/binary>>) when C >= $A, C =< $Z -> true;
+has_upper(<<_, Rest/binary>>) -> has_upper(Rest).
 
 to_lower_char(C) when C >= $A, C =< $Z -> C + 32;
 to_lower_char(C) -> C.
@@ -1072,9 +1077,15 @@ to_int(Bin) ->
 -include_lib("eunit/include/eunit.hrl").
 
 to_lower_test_() ->
+    Lower = <<"content-type">>,
+    Boundary = <<"@`[{123-_\x80\xff">>,
     [?_assertEqual(<<"hello world">>, to_lower(<<"Hello World">>)),
      ?_assertEqual(<<"">>, to_lower(<<"">>)),
-     ?_assertEqual(<<"a1b2c3">>, to_lower(<<"A1B2C3">>))].
+     ?_assertEqual(<<"a1b2c3">>, to_lower(<<"A1B2C3">>)),
+     ?_assertEqual(<<"@az[">>, to_lower(<<"@AZ[">>)),
+     ?_assertEqual(Lower, to_lower(Lower)),
+     ?_assert(erts_debug:same(Lower, to_lower(Lower))),
+     ?_assert(erts_debug:same(Boundary, to_lower(Boundary)))].
 
 trim_test_() ->
     [?_assertEqual(<<"abc">>, trim(<<" \tabc \t">>)),
