@@ -145,7 +145,7 @@ Inside the server, `h1_server` re-routes `{h1, Conn, {data, …}}` / `{trailers,
 
 - Advertised via `{alpn_advertised_protocols, [<<"http/1.1">>]}` on the client and `{alpn_preferred_protocols, [<<"http/1.1">>]}` on the server listen socket.
 - TLS handshake is deferred to the connection process (not blocking the acceptor).
-- **Client defaults:** `{verify, verify_peer}` plus OS trust store via `public_key:cacerts_get/0` plus hostname verification via `public_key:pkix_verify_hostname_match_fun(https)`. SNI is set automatically when the connect host is a DNS name (not an IP literal). Callers that explicitly pass `ssl_opts` can opt out of any of these — the user list wins on every key.
+- **Client defaults:** `{verify, verify_peer}` plus OS trust store via `public_key:cacerts_get/0` plus hostname verification via `public_key:pkix_verify_hostname_match_fun(https)`. SNI is set automatically when the connect host is a DNS name. An IP literal, as a string or a tuple, sends no SNI and is checked against the certificate's IP addresses; an IPv6 literal goes in brackets in the default `Host` header. Callers that explicitly pass `ssl_opts` can opt out of any of these — the user list wins on every key.
 
 ## Intentionally out of scope
 
@@ -193,7 +193,7 @@ Run everything with `rebar3 eunit` and `rebar3 ct`; the case counts are in their
 - `h1_flow_control_SUITE`: raw-socket cases for `flow_control => manual` on both sides: a reader that never reads, consuming content-length, chunked and (client) close-delimited bodies, `consume/3` after the body and on `auto`, an early 413, a handler that exits, pipelining and `request_timeout` while paused, and the client's connection-wide default.
 - `h1_listener_owner_SUITE`: a server keeps accepting after the process that started it exits.
 - `h1_peercert_SUITE`: `h1:peercert/1` on the server and the client.
-- `h1_connection_info_SUITE`: `h1:connection_info/1` over TLS with and without SNI, over plain TCP, on a client connection, on a handed-over socket and after close.
+- `h1_connection_info_SUITE`: `h1:connection_info/1` over TLS with and without SNI, over plain TCP, on a client connection, on a handed-over socket and after close; a client connecting to an IPv4 or IPv6 literal sends no SNI.
 - `h1_serve_socket_SUITE`: `h1:serve_socket/2` with a socket the caller accepted, over TCP and TLS with ALPN.
 - `h1_ranch_SUITE`: the h1 client against a Ranch listener embedding `h1_connection`, as in `docs/ranch.md`.
 - `h1_interop_SUITE`: curl / python3 / nginx probes, skipped when the tool is absent.

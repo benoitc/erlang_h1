@@ -26,9 +26,22 @@ connect(Host, Port, Opts) ->
         ssl -> connect_ssl(Host, Port, Opts, Timeout)
     end.
 
+%% An IP literal given as a string is connected to as an address tuple.
+%% Given as a string, `ssl' sends it as the TLS server name, which RFC 6066
+%% §3 forbids, and an IPv6 literal such as "::1" fails to resolve. As a
+%% tuple, no server name is sent; the certificate is still checked against
+%% the IP address.
+connect_host(Host) when is_list(Host) ->
+    case inet:parse_address(Host) of
+        {ok, Addr} -> Addr;
+        {error, _} -> Host
+    end;
+connect_host(Host) ->
+    Host.
+
 connect_tcp(Host, Port, Opts, Timeout) ->
     TcpOpts = [{active, false}, {mode, binary}, {packet, raw}],
-    case gen_tcp:connect(Host, Port, TcpOpts, Timeout) of
+    case gen_tcp:connect(connect_host(Host), Port, TcpOpts, Timeout) of
         {ok, Socket} -> start_connection(Host, Socket, gen_tcp, Opts, Timeout);
         {error, Reason} -> {error, Reason}
     end.
@@ -45,7 +58,7 @@ connect_ssl(Host, Port, Opts, Timeout) ->
                     [{match_fun, public_key:pkix_verify_hostname_match_fun(https)}]}]
                ++ sni_opt(Host),
     SSLOpts = merge(Defaults, maps:get(ssl_opts, Opts, [])),
-    case ssl:connect(Host, Port, SSLOpts, Timeout) of
+    case ssl:connect(connect_host(Host), Port, SSLOpts, Timeout) of
         {ok, Socket} -> start_connection(Host, Socket, ssl, Opts, Timeout);
         {error, Reason} -> {error, Reason}
     end.
@@ -55,17 +68,11 @@ cacerts() ->
     catch _:_ -> []
     end.
 
-sni_opt(Host) when is_list(Host) ->
-    case is_ip_literal(Host) of
-        true  -> [];
-        false -> [{server_name_indication, Host}]
-    end;
-sni_opt(_) -> [].
-
-is_ip_literal(H) ->
-    case inet:parse_address(H) of
-        {ok, _} -> true;
-        _       -> false
+%% A host name is sent as the TLS server name; an IP literal never is.
+sni_opt(Host) ->
+    case connect_host(Host) of
+        Name when is_list(Name) -> [{server_name_indication, Name}];
+        _ -> []
     end.
 
 start_connection(Host, Socket, Transport, Opts, Timeout) ->
@@ -108,10 +115,15 @@ activate(Pid, Timeout) ->
 transfer(gen_tcp, Socket, Pid) -> gen_tcp:controlling_process(Socket, Pid);
 transfer(ssl, Socket, Pid) -> ssl:controlling_process(Socket, Pid).
 
-peer_host_bin(Host) when is_list(Host)   -> iolist_to_binary(Host);
-peer_host_bin(Host) when is_tuple(Host)  ->
-    iolist_to_binary(inet:ntoa(Host));
-peer_host_bin(_) -> undefined.
+%% The default `Host:' header. An IPv6 address goes in brackets
+%% (RFC 9110 §7.2, RFC 3986 §3.2.2).
+peer_host_bin(Host) ->
+    case connect_host(Host) of
+        Name when is_list(Name) -> iolist_to_binary(Name);
+        {_, _, _, _} = V4 -> iolist_to_binary(inet:ntoa(V4));
+        {_, _, _, _, _, _, _, _} = V6 -> iolist_to_binary(["[", inet:ntoa(V6), "]"]);
+        _ -> undefined
+    end.
 
 close(gen_tcp, Sock) -> _ = gen_tcp:close(Sock), ok;
 close(ssl, Sock) -> _ = ssl:close(Sock), ok.
