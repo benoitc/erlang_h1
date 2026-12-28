@@ -77,6 +77,33 @@
 -type status() :: 100..599.
 -type server_ref() :: {pid(), reference(), inet:port_number()}.
 
+%% Connection metadata cached once per accepted connection and passed to
+%% 6-arity handlers (`fun/6' or `Mod:handle_request/6'). `peer' and `peercert'
+%% carry the results of `h1:peername/1' and `h1:peercert/1' recorded when the
+%% connection started, avoiding per-request synchronous calls.
+-type handler_conn_info() :: #{
+    peer := {ok, {inet:ip_address(), inet:port_number()}} | {error, term()},
+    peercert := {ok, binary()} | {error, term()}
+}.
+
+%% How `h1_server' invokes the request handler:
+%% - `spawn' (default): spawns a per-request process and forwards body/trailer/
+%%   reset events as `{h1_stream, StreamId, Event}'.
+%% - `inline': invokes the handler directly inside the per-connection
+%%   `h1_server' process without spawning an intermediate process. The inline
+%%   handler may consume `{h1, Conn, {data | trailers | stream_reset, StreamId, ...}}'
+%%   messages directly, or spawn its own per-request worker `Pid' and return
+%%   `{h1_stream, Pid}' / `{h1_stream, Pid, MRef}' (for `{h1_stream, StreamId, ...}'
+%%   forwarding) or `{h1, Pid}' / `{h1, Pid, MRef}' (for raw `{h1, Conn, ...}'
+%%   forwarding).
+-type handler_mode() :: spawn | inline.
+
+-type handler() ::
+    fun((connection(), stream_id(), binary(), binary(), headers()) -> any())
+  | fun((connection(), stream_id(), binary(), binary(), headers(),
+         handler_conn_info()) -> any())
+  | module().
+
 -type connect_opts() :: #{
     transport => tcp | ssl,
     ssl_opts => [ssl:tls_client_option()],
@@ -101,8 +128,8 @@
     ssl_opts => [ssl:tls_option()],
     ip => inet:ip_address(),
     inet6 => boolean(),
-    handler := fun((connection(), stream_id(), binary(), binary(), headers()) -> any())
-              | module(),
+    handler := handler(),
+    handler_mode => handler_mode(),
     acceptors => pos_integer(),
     handshake_timeout => timeout(),
     idle_timeout => timeout(),
@@ -133,6 +160,7 @@
 -type respond_opts() :: #{early_response_drain => early_response_drain()}.
 
 -export_type([connection/0, stream_id/0, headers/0, status/0, server_ref/0,
+              handler_conn_info/0, handler_mode/0, handler/0,
               connect_opts/0, server_opts/0, early_response_drain/0,
               respond_opts/0]).
 
@@ -309,7 +337,7 @@ spawn_listener(Transport, ListenSocket, Bound, Opts) ->
     Handler = maps:get(handler, Opts),
     Acceptors = maps:get(acceptors, Opts, erlang:system_info(schedulers)),
     ConnOpts = conn_opts(Opts),
-    ServerOpts = maps:with([handshake_timeout], Opts),
+    ServerOpts = maps:with([handshake_timeout, handler_mode], Opts),
     Ref = make_ref(),
     Args = #{transport => Transport,
              listen_socket => ListenSocket,
@@ -384,7 +412,8 @@ serve_socket(Socket, Opts) ->
     case maps:find(handler, Opts) of
         {ok, Handler} ->
             Transport = h1_connection:transport_of(Socket),
-            Args = [Socket, Transport, Handler, conn_opts(Opts), #{}],
+            ServerOpts = (maps:with([handler_mode], Opts))#{caller => self()},
+            Args = [Socket, Transport, Handler, conn_opts(Opts), ServerOpts],
             Pid = proc_lib:spawn_link(h1_server, init_serve, Args),
             case transfer_socket(Transport, Socket, Pid) of
                 ok ->
