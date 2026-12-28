@@ -4,7 +4,7 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.15.1] - 2026-12-29
 
 ### Fixed
 
@@ -12,9 +12,9 @@ follow [Semantic Versioning](https://semver.org/).
   such as `"127.0.0.1"`, sent that address as the TLS server name (SNI),
   which the TLS specification forbids. It now sends no server name. The
   server's certificate is still checked against the IP address. An IPv6
-  address such as
-  `"::1"` could not be connected to at all, over TCP or TLS; it now
-  connects, and the default `Host` header puts it in brackets.
+  address such as `"::1"` could not be connected to at all, over TCP or
+  TLS; it now connects, and the default `Host` header puts it in
+  brackets.
 - The `Host` header a client adds by default left out the port, so a
   connection to port 8080 sent only the host name. A server or proxy that
   picks the site from `Host` could then answer for the wrong one. The
