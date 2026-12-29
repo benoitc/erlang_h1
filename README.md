@@ -455,7 +455,32 @@ Not calling `h1:continue/2` (and instead sending the final response directly) is
 
 ### Pipelining
 
-`h1_server` spawns one handler process per request. Pipelined requests are served one at a time: the connection reads the next request only once the response to the current one has ended, so responses are written in order (RFC 9112 §9.3.2) even if a handler returns early and finishes its response from another process. Input read ahead is held and reading pauses, so TCP holds back a client that pipelines faster than it is answered. Handlers still get their own mailbox for body streaming. Scale request-rate by raising `acceptors` (default: one per scheduler).
+By default `h1_server` spawns one handler process per request; see [Running handlers without a process per request](#running-handlers-without-a-process-per-request) to avoid that. Pipelined requests are served one at a time: the connection reads the next request only once the response to the current one has ended, so responses are written in order (RFC 9112 §9.3.2) even if a handler returns early and finishes its response from another process. Input read ahead is held and reading pauses, so TCP holds back a client that pipelines faster than it is answered. Handlers still get their own mailbox for body streaming. Scale request-rate by raising `acceptors` (default: one per scheduler).
+
+### Running handlers without a process per request
+
+You can skip two per-request costs when you embed h1 in your own framework or
+serve many small requests:
+
+- Give your handler a sixth argument to receive the peer address and
+  certificate, read once when the connection starts, instead of calling
+  `h1:peername/1` and `h1:peercert/1` on each request.
+- Set `handler_mode => inline` to run the handler in the connection's server
+  process instead of a new one.
+
+```erlang
+h1:start_server(8080, #{handler => fun hello/6,
+                        handler_mode => inline}).
+
+hello(Conn, Id, _Method, _Path, _Headers, #{peer := {ok, {Ip, _Port}}}) ->
+    h1:respond(Conn, Id, 200, [], inet:ntoa(Ip)).
+```
+
+An inline handler receives body events as `{h1, Conn, {data, Id, Bin, Fin}}`,
+not `{h1_stream, Id, _}`, and must return when it gets
+`{h1, Conn, {stream_reset, Id, _}}`. Before you read a body inline, or hand the
+request to a worker of your own, read
+[Server handler modes](docs/features.md#server-handler-modes-and-cached-connection-metadata).
 
 ### Serving a socket you accepted yourself
 
@@ -720,6 +745,7 @@ socket returned by `h1:accept_upgrade/3` or `h1:accept_connect/3`, and returns
   cacerts                => [binary()],                %% trust anchors for client certs
   verify                 => verify_none | verify_peer, %% default: verify_none
   handler                := fun(...) | module(),       %% required
+  handler_mode           => spawn | inline,            %% default: spawn
   acceptors              => pos_integer(),             %% default: erlang:system_info(schedulers)
   buffer                 => pos_integer(),             %% socket read size; default: 65_536 over tcp, OTP's over ssl
   handshake_timeout      => timeout(),                 %% default: 30_000
@@ -740,8 +766,9 @@ socket returned by `h1:accept_upgrade/3` or `h1:accept_connect/3`, and returns
   recv_window            => pos_integer()}.            %% default: 65_536, manual only
 ```
 
-Every option below `handshake_timeout` is per-connection and is also accepted
-by [`h1:serve_socket/2`](#serving-a-socket-you-accepted-yourself).
+Every option below `handshake_timeout`, and `handler_mode`, is per-connection
+and is also accepted by
+[`h1:serve_socket/2`](#serving-a-socket-you-accepted-yourself).
 
 `early_response_drain` bounds how much of an unread request body the server
 reads and discards after responding early (see "Responding before the body is

@@ -93,7 +93,9 @@ invoke(Mod, Conn, Id, M, P, Hs) when is_atom(Mod) ->
 That's enough to serve traffic. Note the two things `h1_connection` requires and nothing else:
 
 1. **Socket ownership**: call `controlling_process/2` on the appropriate transport module *after* `h1_connection:start_link` returns. The connection process must own the socket before it starts reading.
-2. **Activation**: call `h1_connection:activate/1` to flip the socket to `{active, once}` mode and start the parser.
+2. **Activation**: call `h1_connection:activate/1` to start reading the socket and parsing. The connection manages the socket's active mode itself, so leave the socket passive.
+
+The connection reads with the buffer size Ranch's listen socket was given. If you receive large uploads over TCP, add `{buffer, 65536}` to Ranch's `socket_opts`, which is what `h1:start_server/2` uses. Over TLS a larger buffer also raises the memory each stalled upload can hold; see `buffer` in [features.md](features.md#connection-state-machine).
 
 Everything else (parse, drive the state machine, emit events) is handled for you.
 

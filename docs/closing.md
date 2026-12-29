@@ -109,6 +109,6 @@ end.
 - The close point is the `close_at` field in `h1_connection.erl`. `mark_last/2`, `served/2` and `cancel_due/1` set and read it.
 - `server_close/5` is the only place that chooses between closing at once and staging. `input_pending/2` decides. `enter_lingering_close/3` runs the drain.
 - A response to a `CONNECT` becomes the last through `last_after_connect/2`, called where a final response is committed. A response to an upgrade request closes through `maybe_set_early_close/2`, because the request was not read to its end.
-- A client connection is started with `h1_connection:start/4`, not linked to its owner; `h1_client:start_connection/5` stops it on every failure path.
+- A client connection is started with `h1_connection:start/4`, not linked to its owner; `h1:connect/3` stops it on every failure path.
 - Tests: `h1_close_SUITE` (last response), `h1_cancel_SUITE` (cancels, handler crashes, the reset during an upload), the refused `CONNECT` cases in `h1_connect_SUITE`, and the early-response and client owner cases in `h1_e2e_SUITE`.
 - A regression test for a reset must drive a raw `gen_tcp` peer, and must read only after the reset could have arrived. Otherwise the client reads the bytes first and the test passes without the fix. `cancel_during_upload` in `h1_cancel_SUITE` shows the recipe.
