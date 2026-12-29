@@ -31,7 +31,9 @@
     handler_close_pipelined/1,
     trailers_request_close/1,
     trailers_keepalive_no_leak/1,
-    trailers_early_response/1
+    trailers_early_response/1,
+    multiple_connection_headers_close/1,
+    active_n_keepalive_and_pipeline_rearm/1
 ]).
 
 all() ->
@@ -40,7 +42,9 @@ all() ->
      handler_close, handler_close_streamed, handler_close_token,
      handler_close_pipelined,
      trailers_request_close, trailers_keepalive_no_leak,
-     trailers_early_response].
+     trailers_early_response,
+     multiple_connection_headers_close,
+     active_n_keepalive_and_pipeline_rearm].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(h1),
@@ -210,6 +214,48 @@ trailers_early_response(Config) ->
     Expected = <<"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n"
                  "connection: close\r\n\r\n" ?TRAILERS_BODY>>,
     ?assertEqual({closed, Expected}, recv_all(Sock)),
+    gen_tcp:close(Sock).
+
+%% RFC 9110 §5.3: multiple Connection headers combine as comma-separated
+%% tokens, so `close' in either position still closes after the response.
+multiple_connection_headers_close(Config) ->
+    lists:foreach(
+        fun(Hdrs) ->
+            Sock = connect(Config),
+            ok = gen_tcp:send(Sock, [<<"GET /a HTTP/1.1\r\nhost: x\r\n">>,
+                                     Hdrs, <<"\r\n">>]),
+            ?assertEqual({closed, resp_close(<<"a">>)}, recv_all(Sock)),
+            gen_tcp:close(Sock)
+        end,
+        [<<"connection: keep-alive\r\nconnection: close\r\n">>,
+         <<"connection: close\r\nconnection: keep-alive\r\n">>]),
+    ?assertEqual([<<"/a">>, <<"/a">>], seen()).
+
+%% More than 2x ACTIVE_N sequential keep-alive requests plus an interleaved
+%% pipelined burst on one connection: exercises multiple `{tcp_passive, Sock}'
+%% re-arms and dropping cleanly to passive while `held' is non-empty.
+active_n_keepalive_and_pipeline_rearm(Config) ->
+    Sock = connect(Config),
+    Expected = resp(<<"a">>),
+    lists:foreach(
+        fun(_) ->
+            ok = gen_tcp:send(Sock, req(<<"/a">>, [])),
+            ?assertEqual(Expected, recv_exact(Sock, byte_size(Expected)))
+        end,
+        lists:seq(1, 40)),
+    %% Interleaved pipelined burst (drops active_n to passive on held input,
+    %% then resumes cleanly for subsequent keep-alive requests).
+    ok = gen_tcp:send(Sock, [req(<<"/a">>, []), req(<<"/b">>, []),
+                             req(<<"/c">>, [])]),
+    Burst = <<(resp(<<"a">>))/binary, (resp(<<"b">>))/binary,
+              (resp(<<"c">>))/binary>>,
+    ?assertEqual(Burst, recv_exact(Sock, byte_size(Burst))),
+    lists:foreach(
+        fun(_) ->
+            ok = gen_tcp:send(Sock, req(<<"/a">>, [])),
+            ?assertEqual(Expected, recv_exact(Sock, byte_size(Expected)))
+        end,
+        lists:seq(1, 20)),
     gen_tcp:close(Sock).
 
 %% ----------------------------------------------------------------------------

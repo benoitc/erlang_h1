@@ -229,36 +229,35 @@ match_eol(<<>>, _) -> nomatch.
 %% --- request line -----------------------------------------------------------
 
 parse_request_line(#h1_parser{buffer = B} = St) ->
-    parse_method(B, St, <<>>).
+    parse_method(B, B, 0, St).
 
-parse_method(<<>>, _St, _Acc) -> {error, bad_request};
-parse_method(<<$\r, _/binary>>, _St, _Acc) -> {error, bad_request};
-parse_method(<<$\s, Rest/binary>>, St, Acc) when byte_size(Acc) > 0 ->
-    parse_uri(Rest, St, Acc);
-parse_method(<<C, Rest/binary>>, St, Acc) when C > 32, C < 127, C =/= $: ->
-    Acc2 = <<Acc/binary, C>>,
-    case byte_size(Acc2) > ?H1_MAX_METHOD_SIZE of
-        true -> {error, method_too_long};
-        false -> parse_method(Rest, St, Acc2)
-    end;
-parse_method(_, _St, _Acc) ->
+parse_method(<<>>, _Orig, _Len, _St) -> {error, bad_request};
+parse_method(<<$\r, _/binary>>, _Orig, _Len, _St) -> {error, bad_request};
+parse_method(<<$\s, Rest/binary>>, Orig, Len, St) when Len > 0 ->
+    parse_uri(Rest, St, binary:part(Orig, 0, Len));
+parse_method(<<C, _/binary>>, _Orig, Len, _St)
+  when C > 32, C < 127, C =/= $:, Len >= ?H1_MAX_METHOD_SIZE ->
+    {error, method_too_long};
+parse_method(<<C, Rest/binary>>, Orig, Len, St)
+  when C > 32, C < 127, C =/= $: ->
+    parse_method(Rest, Orig, Len + 1, St);
+parse_method(_, _Orig, _Len, _St) ->
     {error, invalid_method}.
 
 parse_uri(<<$\r, _/binary>>, _St, _M) -> {error, bad_request};
 parse_uri(<<"* ", Rest/binary>>, St, Method) ->
     parse_version(Rest, St, Method, <<"*">>);
-parse_uri(Bin, St, Method) -> parse_uri_path(Bin, St, Method, <<>>).
+parse_uri(Bin, St, Method) ->
+    parse_uri_path(Bin, Bin, 0, St, Method).
 
-parse_uri_path(<<>>, _St, _M, _Acc) -> {error, bad_request};
-parse_uri_path(<<$\r, _/binary>>, _St, _M, _Acc) -> {error, bad_request};
-parse_uri_path(<<$\s, Rest/binary>>, St, Method, Acc) when byte_size(Acc) > 0 ->
-    parse_version(Rest, St, Method, Acc);
-parse_uri_path(<<C, Rest/binary>>, St, Method, Acc) ->
-    Acc2 = <<Acc/binary, C>>,
-    case byte_size(Acc2) > ?H1_MAX_URI_SIZE of
-        true -> {error, uri_too_long};
-        false -> parse_uri_path(Rest, St, Method, Acc2)
-    end.
+parse_uri_path(<<>>, _Orig, _Len, _St, _M) -> {error, bad_request};
+parse_uri_path(<<$\r, _/binary>>, _Orig, _Len, _St, _M) -> {error, bad_request};
+parse_uri_path(<<$\s, Rest/binary>>, Orig, Len, St, Method) when Len > 0 ->
+    parse_version(Rest, St, Method, binary:part(Orig, 0, Len));
+parse_uri_path(<<_, _/binary>>, _Orig, Len, _St, _M) when Len >= ?H1_MAX_URI_SIZE ->
+    {error, uri_too_long};
+parse_uri_path(<<_, Rest/binary>>, Orig, Len, St, Method) ->
+    parse_uri_path(Rest, Orig, Len + 1, St, Method).
 
 parse_version(<<"HTTP/", Hi, ".", Lo, Rest0/binary>>, St, Method, URI)
     when Hi >= $0, Hi =< $9, Lo >= $0, Lo =< $9 ->
@@ -353,22 +352,59 @@ parse_header_step(#h1_parser{} = St) ->
 %% Bound the whole header (or trailer) block so a peer can't grow the
 %% buffer without end, whether by dribbling a line that never terminates
 %% or by stacking headers that stay under the per-field and count limits.
-parse_header_line(#h1_parser{buffer = B, header_bytes = HB,
+%% Locate the line terminator within the remaining header-block budget
+%% first so coalesced body (or pipelined) bytes after the headers do not
+%% count against max_header_block_size.
+%%
+%% Invariant: `header_bytes' counts only original wire bytes already
+%% removed from `buffer'. When `folded_line' holds a completed line
+%% awaiting obs-fold lookahead, its wire bytes are already counted in
+%% `header_bytes' and are never placed back into `buffer'.
+parse_header_line(#h1_parser{folded_line = Line, buffer = <<>>,
+                             header_bytes = HB,
+                             max_header_block_size = Max} = St)
+    when Line =/= undefined ->
+    case HB >= Max of
+        true  -> {error, header_block_too_large};
+        false -> {more, St}
+    end;
+parse_header_line(#h1_parser{folded_line = Line,
+                             buffer = <<$\s, _/binary>> = B} = St)
+    when Line =/= undefined ->
+    obs_fold(Line, B, St#h1_parser{folded_line = undefined});
+parse_header_line(#h1_parser{folded_line = Line,
+                             buffer = <<$\t, _/binary>> = B} = St)
+    when Line =/= undefined ->
+    obs_fold(Line, B, St#h1_parser{folded_line = undefined});
+parse_header_line(#h1_parser{folded_line = Line, buffer = B} = St)
+    when Line =/= undefined ->
+    emit_header_line(Line, B, St#h1_parser{folded_line = undefined});
+parse_header_line(#h1_parser{header_bytes = HB,
                              max_header_block_size = Max})
-    when HB + byte_size(B) > Max ->
+    when HB >= Max ->
     {error, header_block_too_large};
-%% Find the end of one header line with a single scan for LF (accepting
-%% either CRLF or a bare LF), instead of a probe split followed by a
-%% consume split. The line and remainder are reference slices, not copies.
-parse_header_line(#h1_parser{buffer = B} = St) ->
-    case binary:match(B, <<"\n">>) of
+parse_header_line(#h1_parser{buffer = <<>>} = St) ->
+    {more, St};
+parse_header_line(#h1_parser{buffer = B, header_bytes = HB,
+                             max_header_block_size = Max} = St) ->
+    Remaining = Max - HB,
+    BufLen = byte_size(B),
+    Match = case BufLen =< Remaining of
+        true  -> binary:match(B, <<"\n">>);
+        false -> binary:match(B, <<"\n">>, [{scope, {0, Remaining}}])
+    end,
+    case Match of
         nomatch ->
-            {more, St};
+            case BufLen >= Remaining of
+                true  -> {error, header_block_too_large};
+                false -> {more, St}
+            end;
         {Pos, 1} ->
-            RestLen = byte_size(B) - (Pos + 1),
-            St1 = St#h1_parser{header_bytes = St#h1_parser.header_bytes + Pos + 1},
+            LineBytes = Pos + 1,
+            RestLen = BufLen - LineBytes,
+            St1 = St#h1_parser{header_bytes = HB + LineBytes},
             dispatch_header_line(line_before_lf(B, Pos),
-                                 binary:part(B, Pos + 1, RestLen), St1)
+                                 binary:part(B, LineBytes, RestLen), St1)
     end.
 
 %% Bytes before the LF, dropping a trailing CR when the line ended in CRLF.
@@ -380,24 +416,42 @@ line_before_lf(B, Pos) ->
 
 %% End of headers — enforce RFC 9112 §6.1 (CL + TE).
 dispatch_header_line(<<>>, Rest, St) ->
-    case finalize_headers(St#h1_parser{buffer = Rest, state = on_body}) of
+    case finalize_headers(St#h1_parser{buffer = Rest,
+                                       state = on_body,
+                                       folded_line = undefined}) of
         {ok, St1} -> {headers_complete, St1};
         {error, _} = E -> E
     end;
+dispatch_header_line(_Line, _Rest,
+                     #h1_parser{header_bytes = HB,
+                                max_header_block_size = Max})
+    when HB >= Max ->
+    %% A non-empty line already exhausted the header-block budget, leaving
+    %% no room for the terminating empty line.
+    {error, header_block_too_large};
+dispatch_header_line(Line, <<>>, St) ->
+    %% Hold the completed line until at least one following byte arrives so
+    %% a continuation line starting with SP/HTAB folds identically across
+    %% any socket segment boundary (RFC 9112 §5.2).
+    {more, St#h1_parser{folded_line = Line, buffer = <<>>}};
 dispatch_header_line(Line, <<$\s, _/binary>> = Rest, St) ->
     obs_fold(Line, Rest, St);
 dispatch_header_line(Line, <<$\t, _/binary>> = Rest, St) ->
     obs_fold(Line, Rest, St);
 dispatch_header_line(Line, Rest, St) ->
+    emit_header_line(Line, Rest, St).
+
+emit_header_line(Line, Rest, St) ->
     case split_header(Line) of
         {ok, Key0, Value} ->
-            ValidName = valid_header_name(Key0),
-            case {ValidName, byte_size(Key0), byte_size(Value)} of
-                {true, KN, _} when KN > (St#h1_parser.max_header_name_size) ->
+            MaxName = St#h1_parser.max_header_name_size,
+            MaxVal = St#h1_parser.max_header_value_size,
+            if
+                byte_size(Key0) > MaxName ->
                     {error, header_name_too_long};
-                {true, _, VN} when VN > (St#h1_parser.max_header_value_size) ->
+                byte_size(Value) > MaxVal ->
                     {error, header_value_too_long};
-                {true, _, _} ->
+                true ->
                     %% Normalize to lowercase so callers can do simple
                     %% proplists lookups and the event shape matches h2
                     %% (which requires lowercase header names on the wire).
@@ -406,23 +460,60 @@ dispatch_header_line(Line, Rest, St) ->
                                         St#h1_parser{buffer = Rest,
                                                      header_count =
                                                          St#h1_parser.header_count + 1}),
-                    {header, {Key, Value}, St1};
-                {false, _, _} ->
-                    {error, invalid_header_name}
+                    {header, {Key, Value}, St1}
             end;
         {error, R} ->
             {error, R}
     end.
 
-%% RFC 9112 §5.3: accept obs-fold by rewriting the leading whitespace to a
-%% single space, re-checking the folded value against max_header_value_size.
-obs_fold(Line, Rest, St) ->
-    Max = St#h1_parser.max_header_value_size,
+%% RFC 9112 §5.2: accept obs-fold by rewriting the leading whitespace to a
+%% single space, re-checking the folded value against max_header_value_size
+%% and bounding the continuation line against max_header_block_size without
+%% scanning or copying any body bytes coalesced after the headers.
+%% When the continuation line is incomplete, keep `Line' in `folded_line'
+%% and leave only the unconsumed continuation bytes in `buffer' so every
+%% original wire byte is counted in `header_bytes' exactly once.
+obs_fold(Line, Rest, #h1_parser{header_bytes = HB,
+                                max_header_block_size = MaxBlock,
+                                max_header_value_size = MaxVal,
+                                max_header_name_size = MaxName} = St) ->
+    Remaining = MaxBlock - HB,
+    MaxLine = MaxVal + MaxName + 2,
     Tail = binary:part(Rest, 1, byte_size(Rest) - 1),
-    Folded = iolist_to_binary([Line, $\s, Tail]),
-    case byte_size(Folded) > Max + St#h1_parser.max_header_name_size + 2 of
-        true  -> {error, header_value_too_long};
-        false -> parse_header_line(St#h1_parser{buffer = Folded})
+    TailLen = byte_size(Tail),
+    ScopeLen = min(TailLen, max(0, Remaining - 1)),
+    case binary:match(Tail, <<"\n">>, [{scope, {0, ScopeLen}}]) of
+        {ContPos, 1} ->
+            ContBytes = ContPos + 2,
+            ContLine = line_before_lf(Tail, ContPos),
+            FoldedLen = byte_size(Line) + 1 + byte_size(ContLine),
+            if
+                FoldedLen > MaxLine ->
+                    {error, header_value_too_long};
+                HB + ContBytes > MaxBlock ->
+                    {error, header_block_too_large};
+                true ->
+                    NewLine = <<Line/binary, $\s, ContLine/binary>>,
+                    NewRest = binary:part(Tail, ContPos + 1,
+                                          TailLen - (ContPos + 1)),
+                    dispatch_header_line(
+                        NewLine, NewRest,
+                        St#h1_parser{header_bytes = HB + ContBytes})
+            end;
+        nomatch ->
+            TrailingCR = case TailLen > 0 andalso
+                              binary:at(Tail, TailLen - 1) =:= $\r of
+                true  -> 1;
+                false -> 0
+            end,
+            if
+                HB + byte_size(Rest) >= MaxBlock ->
+                    {error, header_block_too_large};
+                byte_size(Line) + 1 + TailLen - TrailingCR > MaxLine ->
+                    {error, header_value_too_long};
+                true ->
+                    {more, St#h1_parser{folded_line = Line, buffer = Rest}}
+            end
     end.
 
 split_header(Line) ->
@@ -504,8 +595,11 @@ maybe_set_te(<<"transfer-encoding">>, V, St) ->
     St#h1_parser{te = to_lower(V)};
 maybe_set_te(_, _, St) -> St.
 
-maybe_set_connection(<<"connection">>, V, St) ->
+maybe_set_connection(<<"connection">>, V, #h1_parser{connection = undefined} = St) ->
     St#h1_parser{connection = to_lower(V)};
+maybe_set_connection(<<"connection">>, V, #h1_parser{connection = Prev} = St) ->
+    Lower = to_lower(V),
+    St#h1_parser{connection = <<Prev/binary, $,, Lower/binary>>};
 maybe_set_connection(_, _, St) -> St.
 
 maybe_set_ctype(<<"content-type">>, V, St) ->
@@ -672,7 +766,8 @@ transfer_decode(Data, #h1_parser{
                                             state = on_trailers,
                                             body_state = done,
                                             header_count = 0,
-                                            header_bytes = 0});
+                                            header_bytes = 0,
+                                            folded_line = undefined});
         more ->
             {more, St#h1_parser{buffer = Data}, Buf};
         {more, TS2} ->
@@ -809,30 +904,44 @@ read_chunk(Data, Size) ->
 %% Trailers (after the final 0-size chunk)
 %% ----------------------------------------------------------------------------
 
-parse_trailer_step(#h1_parser{buffer = B} = St) ->
+parse_trailer_step(#h1_parser{folded_line = Line} = St)
+    when Line =/= undefined ->
+    %% A completed trailer line is awaiting obs-fold lookahead: resolve it
+    %% before checking for the terminating empty line so a trailing CRLF
+    %% cannot drop the pending trailer.
+    parse_trailer_line(St);
+parse_trailer_step(#h1_parser{buffer = B, header_bytes = HB,
+                              max_header_block_size = Max} = St) ->
     case match_crlf_prefix(B) of
+        crlf when HB > 0, HB + 2 > Max ->
+            {error, header_block_too_large};
         crlf ->
             <<_:16, Rest/binary>> = B,
             {done, Rest};
+        lf when HB > 0, HB + 1 > Max ->
+            {error, header_block_too_large};
         lf ->
             <<_:8, Rest/binary>> = B,
             {done, Rest};
         more ->
             {more, St#h1_parser{state = on_trailers}, <<>>};
         no ->
-            case parse_header_line(St#h1_parser{state = on_trailers}) of
-                {headers_complete, St1} ->
-                    {done, St1#h1_parser.buffer};
-                {header, {K, V}, St1} ->
-                    %% RFC 9110 §6.5.1: a handful of fields MUST NOT
-                    %% appear in trailers. K is already lowercased.
-                    case forbidden_trailer(K) of
-                        true  -> {error, forbidden_trailer};
-                        false -> {trailer, {K, V}, St1}
-                    end;
-                Other ->
-                    Other
-            end
+            parse_trailer_line(St)
+    end.
+
+parse_trailer_line(St) ->
+    case parse_header_line(St#h1_parser{state = on_trailers}) of
+        {headers_complete, St1} ->
+            {done, St1#h1_parser.buffer};
+        {header, {K, V}, St1} ->
+            %% RFC 9110 §6.5.1: a handful of fields MUST NOT
+            %% appear in trailers. K is already lowercased.
+            case forbidden_trailer(K) of
+                true  -> {error, forbidden_trailer};
+                false -> {trailer, {K, V}, St1}
+            end;
+        Other ->
+            Other
     end.
 
 forbidden_trailer(<<"content-length">>)       -> true;
@@ -987,7 +1096,14 @@ parse_trailers_loop(Data, Acc) ->
 
 -spec to_lower(binary()) -> binary().
 to_lower(Bin) when is_binary(Bin) ->
-    << <<(to_lower_char(C))>> || <<C>> <= Bin >>.
+    case has_upper(Bin) of
+        false -> Bin;
+        true  -> << <<(to_lower_char(C))>> || <<C>> <= Bin >>
+    end.
+
+has_upper(<<>>) -> false;
+has_upper(<<C, _/binary>>) when C >= $A, C =< $Z -> true;
+has_upper(<<_, Rest/binary>>) -> has_upper(Rest).
 
 to_lower_char(C) when C >= $A, C =< $Z -> C + 32;
 to_lower_char(C) -> C.
@@ -1022,9 +1138,15 @@ to_int(Bin) ->
 -include_lib("eunit/include/eunit.hrl").
 
 to_lower_test_() ->
+    Lower = <<"content-type">>,
+    Boundary = <<"@`[{123-_\x80\xff">>,
     [?_assertEqual(<<"hello world">>, to_lower(<<"Hello World">>)),
      ?_assertEqual(<<"">>, to_lower(<<"">>)),
-     ?_assertEqual(<<"a1b2c3">>, to_lower(<<"A1B2C3">>))].
+     ?_assertEqual(<<"a1b2c3">>, to_lower(<<"A1B2C3">>)),
+     ?_assertEqual(<<"@az[">>, to_lower(<<"@AZ[">>)),
+     ?_assertEqual(Lower, to_lower(Lower)),
+     ?_assert(erts_debug:same(Lower, to_lower(Lower))),
+     ?_assert(erts_debug:same(Boundary, to_lower(Boundary)))].
 
 trim_test_() ->
     [?_assertEqual(<<"abc">>, trim(<<" \tabc \t">>)),

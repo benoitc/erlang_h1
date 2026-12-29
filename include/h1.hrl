@@ -83,8 +83,14 @@
     %% Counters
     empty_lines      = 0       :: non_neg_integer(),
     header_count     = 0       :: non_neg_integer(),
-    %% Total bytes consumed in the current header (or trailer) block.
-    header_bytes     = 0       :: non_neg_integer()
+    %% Total wire bytes already consumed in the current header (or trailer)
+    %% block. Bytes still in `buffer' are uncounted; bytes carried in
+    %% `folded_line' (plus their original line terminators) are already
+    %% counted here so obs-fold continuations never double-count.
+    header_bytes     = 0       :: non_neg_integer(),
+    %% Completed header (or trailer) line held across a segment boundary
+    %% until the next byte arrives to decide whether obs-fold continues it.
+    folded_line      = undefined :: undefined | binary()
 }).
 
 -endif.

@@ -83,6 +83,17 @@ check_reason(Bin) ->
 %% ----------------------------------------------------------------------------
 
 -spec status_line(non_neg_integer(), version()) -> iodata().
+status_line(200, ?HTTP_1_1) -> <<"HTTP/1.1 200 OK\r\n">>;
+status_line(201, ?HTTP_1_1) -> <<"HTTP/1.1 201 Created\r\n">>;
+status_line(204, ?HTTP_1_1) -> <<"HTTP/1.1 204 No Content\r\n">>;
+status_line(304, ?HTTP_1_1) -> <<"HTTP/1.1 304 Not Modified\r\n">>;
+status_line(400, ?HTTP_1_1) -> <<"HTTP/1.1 400 Bad Request\r\n">>;
+status_line(401, ?HTTP_1_1) -> <<"HTTP/1.1 401 Unauthorized\r\n">>;
+status_line(403, ?HTTP_1_1) -> <<"HTTP/1.1 403 Forbidden\r\n">>;
+status_line(404, ?HTTP_1_1) -> <<"HTTP/1.1 404 Not Found\r\n">>;
+status_line(413, ?HTTP_1_1) -> <<"HTTP/1.1 413 Content Too Large\r\n">>;
+status_line(500, ?HTTP_1_1) -> <<"HTTP/1.1 500 Internal Server Error\r\n">>;
+status_line(503, ?HTTP_1_1) -> <<"HTTP/1.1 503 Service Unavailable\r\n">>;
 status_line(Status, Version) ->
     status_line(Status, status_text(Status), Version).
 
@@ -105,18 +116,31 @@ headers(Headers) ->
     [encode_header_kv(N, V) || {N, V} <- Headers].
 
 encode_header_kv(Name, Value) ->
-    case {is_valid_header_name(Name), is_valid_header_value(Value)} of
-        {true, true}  -> [Name, <<": ">>, Value, <<"\r\n">>];
-        {false, _}    -> error({invalid_header_name, Name});
-        {_, false}    -> error({invalid_header_value, Name})
+    case is_valid_header_name(Name) of
+        false -> error({invalid_header_name, Name});
+        true ->
+            case is_valid_header_value(Value) of
+                true  -> [Name, <<": ">>, Value, <<"\r\n">>];
+                false -> error({invalid_header_value, Name})
+            end
     end.
 
 %% Reject CR/LF in header values (header injection guard).
+%% Short values scan inline without BIF call overhead; longer values use
+%% single-byte binary:match (memchr) without rebuilding a pattern list.
 -spec is_valid_header_value(iodata()) -> boolean().
+is_valid_header_value(Bin) when is_binary(Bin), byte_size(Bin) =< 64 ->
+    no_crlf(Bin);
 is_valid_header_value(Bin) when is_binary(Bin) ->
-    binary:match(Bin, [<<"\r">>, <<"\n">>]) =:= nomatch;
+    binary:match(Bin, <<"\r">>) =:= nomatch andalso
+        binary:match(Bin, <<"\n">>) =:= nomatch;
 is_valid_header_value(Value) ->
     is_valid_header_value(iolist_to_binary(Value)).
+
+no_crlf(<<>>) -> true;
+no_crlf(<<$\r, _/binary>>) -> false;
+no_crlf(<<$\n, _/binary>>) -> false;
+no_crlf(<<_, Rest/binary>>) -> no_crlf(Rest).
 
 %% RFC 9110 §5.1: field-name = token = 1*tchar. We reject any byte that
 %% isn't a printable ASCII tchar — this catches CR/LF injection but also

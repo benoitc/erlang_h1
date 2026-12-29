@@ -141,6 +141,21 @@ Identical shape to `h2` and `quic_h3` except for `upgrade` / `upgraded` (H1-only
 
 Inside the server, `h1_server` re-routes `{h1, Conn, {data, …}}` / `{trailers, …}` as `{h1_stream, StreamId, …}` messages to the spawned handler process — the same shape body handlers use to collect POST / chunked uploads.
 
+### Server handler modes and cached connection metadata
+
+By default (`handler_mode => spawn`), `h1_server` spawns a process per request and invokes `Fun(Conn, StreamId, Method, Path, Headers)` or `Mod:handle_request/5`.
+
+Two opt-in server features eliminate per-request IPC and double-spawning for embedders such as Livery:
+
+- **6-arity handler (`fun/6` or `Mod:handle_request/6`):** receives a 6th argument `ConnInfo = #{peer := Peer, peercert := PeerCert}` cached once when the connection starts (`peer` and `peercert` hold the results of `h1:peername/1` and `h1:peercert/1`), avoiding two synchronous calls to `h1_connection` on every request. Existing 5-arity handlers remain unchanged.
+- **`handler_mode => inline`** (accepted by both `h1:start_server/2,3` and `h1:serve_socket/2`; default `spawn`): invokes the handler directly inside the per-connection `h1_server` process without spawning an intermediate process:
+  - **Direct inline handler:** runs synchronously inside `h1_server`, sends the response, and returns `ok` (or any non-delegation term). Crashes are caught and answered via `h1:internal_error/2`, and any unreleased `flow_control => manual` window is released on return.
+    - *Mailbox contract:* read body, trailer, and reset events selectively for the current `StreamId` as `{h1, Conn, {data, StreamId, Data, End}}`, `{h1, Conn, {trailers, StreamId, Trailers}}`, and `{h1, Conn, {stream_reset, StreamId, Reason}}`. Always match `{stream_reset, StreamId, Reason}` and return promptly: `h1_connection` delivers it before `{closed, _}` on peer disconnect, `request_timeout`, mid-body parse errors, `h1:stop_server/1`, and `h1:serve_socket/2` caller exit, preventing orphaned handlers.
+    - *Connection signals:* leave `{h1, Conn, {closed, _}}`, `{h1, Conn, {upgraded | connected, ...}}`, and `{'EXIT', _, _}` untouched for `h1_server` to process once the handler returns (`h1_server` also checks connection and caller liveness before re-entering its idle wait).
+    - *`h1:serve_socket/2` lifecycle:* `h1_connection` monitors the `serve_socket/2` caller directly, so caller exit closes the socket immediately and sends `{stream_reset, StreamId, caller_down}` even while a direct inline handler is executing (unless the socket has already been handed off via `accept_upgrade/3` or `accept_connect/3,4`).
+  - **Delegated worker:** an embedder that spawns its own per-request worker `Pid` may return `{h1_stream, Pid}` / `{h1_stream, Pid, MRef}` (to have `h1_server` monitor `Pid` and forward `{h1_stream, StreamId, {data, Data, End} | {trailers, T} | {stream_reset, R}}` until `Pid` exits) or `{h1, Pid}` / `{h1, Pid, MRef}` (to forward raw `{h1, Conn, {data | trailers | stream_reset, StreamId, ...}}` events until `Pid` exits). Abnormal worker exits (`Reason =/= normal, Reason =/= shutdown`) are answered with `h1:internal_error/2`, and any unreleased `flow_control => manual` window is released on exit.
+  - Pipelined requests stay strictly serialized one at a time in request order (RFC 9112 §9.3.2) in both modes.
+
 ### TLS
 
 - Advertised via `{alpn_advertised_protocols, [<<"http/1.1">>]}` on the client and `{alpn_preferred_protocols, [<<"http/1.1">>]}` on the server listen socket.
@@ -195,6 +210,7 @@ Run everything with `rebar3 eunit` and `rebar3 ct`; the case counts are in their
 - `h1_peercert_SUITE`: `h1:peercert/1` on the server and the client.
 - `h1_connection_info_SUITE`: `h1:connection_info/1` over TLS with and without SNI, over plain TCP, on a client connection, on a handed-over socket and after close; a client connecting to an IPv4 or IPv6 literal sends no SNI.
 - `h1_serve_socket_SUITE`: `h1:serve_socket/2` with a socket the caller accepted, over TCP and TLS with ALPN.
+- `h1_server_mode_SUITE`: 6-arity cached `ConnInfo` handlers (`fun/6`, `Mod:handle_request/6`), `handler_mode => inline` direct and delegated-worker modes, crash recovery, manual flow control, `serve_socket/2` caller death and handover, rejected-request dispatch suppression, direct inline reset/cleanup on disconnect/timeout/shutdown, and cancelled pipelined requests.
 - `h1_ranch_SUITE`: the h1 client against a Ranch listener embedding `h1_connection`, as in `docs/ranch.md`.
 - `h1_interop_SUITE`: curl / python3 / nginx probes, skipped when the tool is absent.
 - `rebar3 dialyzer`: clean.

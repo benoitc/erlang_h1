@@ -4,6 +4,40 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Server handlers can now take a sixth argument carrying the connection's
+  cached peer address and peer certificate, avoiding per-request lookups
+  for embedders that inspect them on every request. Existing five-arity
+  handlers work unchanged.
+- `h1:start_server/2,3` and `h1:serve_socket/2` accept `handler_mode =>
+  inline` (default `spawn`) to run handlers inside the connection process
+  instead of spawning an intermediate process per request, either handling
+  the request directly or delegating stream events to a caller-spawned
+  worker.
+
+### Changed
+
+- Reduced per-request allocations, redundant header scans, timer churn,
+  socket option calls, and per-request process messaging on the HTTP/1.1
+  server path while preserving pipelining order, flow control, and parser
+  limits.
+
+### Fixed
+
+- A valid request whose headers fit within `max_header_block_size` could
+  be rejected with 431 when its body or a following pipelined request
+  arrived in the same socket read, or when a folded header or trailer
+  line (`obs-fold`) was split across socket reads. Only original header
+  and trailer bytes now count toward `max_header_block_size`, each once,
+  independent of socket segmentation.
+- Requests rejected for conflicting `Content-Length` values,
+  `Transfer-Encoding` on HTTP/1.0, or forbidden trailer fields now receive
+  a `400 Bad Request` response before the connection closes instead of an
+  abrupt close with no response.
+
 ## [0.15.1] - 2026-12-29
 
 ### Fixed

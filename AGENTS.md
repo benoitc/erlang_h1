@@ -161,7 +161,8 @@ must not lose bytes or close events queued in the mailbox.
   `h1_flow_control_SUITE` (`flow_control => manual` and `consume/3`, server
   and client),
   `h1_connect_SUITE`, `h1_upgrade_SUITE`, `h1_serve_socket_SUITE`,
-  `h1_ranch_SUITE` (with `h1_ranch_protocol`), `h1_interop_SUITE`
+  `h1_server_mode_SUITE`, `h1_ranch_SUITE` (with `h1_ranch_protocol`),
+  `h1_interop_SUITE`
 - Regression tests for wire bugs drive a raw `gen_tcp` peer and assert exact
   bytes; when a bug depends on segment boundaries, send the pieces separately
   with a pause between them
