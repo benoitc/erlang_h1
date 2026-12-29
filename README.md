@@ -34,11 +34,11 @@ was already taken on hex.pm). The OTP application and module atom stay
 
 ```erlang
 %% rebar.config — from hex
-{deps, [{erlang_h1, "0.16.0"}]}.
+{deps, [{erlang_h1, "0.16.1"}]}.
 
 %% Or directly from git
 {deps, [
-    {erlang_h1, {git, "https://github.com/benoitc/erlang_h1.git", {tag, "0.16.0"}}}
+    {erlang_h1, {git, "https://github.com/benoitc/erlang_h1.git", {tag, "0.16.1"}}}
 ]}.
 ```
 
@@ -348,6 +348,11 @@ Notes:
 - Count the body bytes you received, never framing or trailers.
 - `consume/3` returns `{error, unknown_stream}` once the body has ended (as on
   the last chunk above), and `ok` without doing anything on an `auto` server.
+- The server can read one socket buffer past the window. That is 64 KiB by
+  default over TCP, or `recv_window` when you set a smaller one. Over TLS,
+  Erlang's `ssl` also reads up to 100 buffers ahead (about 900 KiB with its
+  default buffer), so a larger `buffer` costs that much more memory for each
+  stalled upload.
 - The window covers one request at a time and resets when its body ends. While
   the server is paused, the next pipelined request is not read.
 - A paused request is still bounded by `request_timeout` and `idle_timeout`:
@@ -450,7 +455,32 @@ Not calling `h1:continue/2` (and instead sending the final response directly) is
 
 ### Pipelining
 
-`h1_server` spawns one handler process per request. Pipelined requests are served one at a time: the connection reads the next request only once the response to the current one has ended, so responses are written in order (RFC 9112 §9.3.2) even if a handler returns early and finishes its response from another process. Input read ahead is held and reading pauses, so TCP holds back a client that pipelines faster than it is answered. Handlers still get their own mailbox for body streaming. Scale request-rate by raising `acceptors` (default: one per scheduler).
+By default `h1_server` spawns one handler process per request; see [Running handlers without a process per request](#running-handlers-without-a-process-per-request) to avoid that. Pipelined requests are served one at a time: the connection reads the next request only once the response to the current one has ended, so responses are written in order (RFC 9112 §9.3.2) even if a handler returns early and finishes its response from another process. Input read ahead is held and reading pauses, so TCP holds back a client that pipelines faster than it is answered. Handlers still get their own mailbox for body streaming. Scale request-rate by raising `acceptors` (default: one per scheduler).
+
+### Running handlers without a process per request
+
+You can skip two per-request costs when you embed h1 in your own framework or
+serve many small requests:
+
+- Give your handler a sixth argument to receive the peer address and
+  certificate, read once when the connection starts, instead of calling
+  `h1:peername/1` and `h1:peercert/1` on each request.
+- Set `handler_mode => inline` to run the handler in the connection's server
+  process instead of a new one.
+
+```erlang
+h1:start_server(8080, #{handler => fun hello/6,
+                        handler_mode => inline}).
+
+hello(Conn, Id, _Method, _Path, _Headers, #{peer := {ok, {Ip, _Port}}}) ->
+    h1:respond(Conn, Id, 200, [], inet:ntoa(Ip)).
+```
+
+An inline handler receives body events as `{h1, Conn, {data, Id, Bin, Fin}}`,
+not `{h1_stream, Id, _}`, and must return when it gets
+`{h1, Conn, {stream_reset, Id, _}}`. Before you read a body inline, or hand the
+request to a worker of your own, read
+[Server handler modes](docs/features.md#server-handler-modes-and-cached-connection-metadata).
 
 ### Serving a socket you accepted yourself
 
@@ -477,6 +507,9 @@ because the handshake already happened. Notes:
   the process it returns.
 - Hand it a passive socket (`{active, false}`). h1 arms the socket itself, and
   bytes an active socket already delivered to your mailbox are lost.
+- h1 keeps the socket's read buffer as you set it. Put `{buffer, 65536}` on a
+  TCP listen socket to read large uploads in fewer, larger chunks, as
+  `start_server/2` does.
 - That process is **linked to the caller**: killing the caller closes the
   connection, and the connection closing does not kill the caller.
 - The connection is not tracked by any listener, so `h1:stop_server/1` does not
@@ -712,7 +745,9 @@ socket returned by `h1:accept_upgrade/3` or `h1:accept_connect/3`, and returns
   cacerts                => [binary()],                %% trust anchors for client certs
   verify                 => verify_none | verify_peer, %% default: verify_none
   handler                := fun(...) | module(),       %% required
+  handler_mode           => spawn | inline,            %% default: spawn
   acceptors              => pos_integer(),             %% default: erlang:system_info(schedulers)
+  buffer                 => pos_integer(),             %% socket read size; default: 65_536 over tcp, OTP's over ssl
   handshake_timeout      => timeout(),                 %% default: 30_000
   idle_timeout           => timeout() | infinity,
   request_timeout        => timeout() | infinity,
@@ -731,8 +766,9 @@ socket returned by `h1:accept_upgrade/3` or `h1:accept_connect/3`, and returns
   recv_window            => pos_integer()}.            %% default: 65_536, manual only
 ```
 
-Every option below `handshake_timeout` is per-connection and is also accepted
-by [`h1:serve_socket/2`](#serving-a-socket-you-accepted-yourself).
+Every option below `handshake_timeout`, and `handler_mode`, is per-connection
+and is also accepted by
+[`h1:serve_socket/2`](#serving-a-socket-you-accepted-yourself).
 
 `early_response_drain` bounds how much of an unread request body the server
 reads and discards after responding early (see "Responding before the body is

@@ -159,7 +159,7 @@ must not lose bytes or close events queued in the mailbox.
   `h1_pipeline_SUITE` (pipelined requests served one at a time, CONNECT
   read-ahead, flood bound),
   `h1_flow_control_SUITE` (`flow_control => manual` and `consume/3`, server
-  and client),
+  and client, and the server's socket read size),
   `h1_connect_SUITE`, `h1_upgrade_SUITE`, `h1_serve_socket_SUITE`,
   `h1_server_mode_SUITE`, `h1_ranch_SUITE` (with `h1_ranch_protocol`),
   `h1_interop_SUITE`

@@ -4,6 +4,22 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.16.1] - 2026-12-29
+
+### Added
+
+- `h1:start_server/2,3` accepts `buffer` to set how many bytes one socket
+  read can return, over TCP and TLS.
+
+### Changed
+
+- Large uploads over TCP are faster: the server now reads up to 64 KiB at a
+  time instead of about 9 KiB, so handlers receive fewer, larger chunks.
+  With `flow_control => manual`, the server can read up to 64 KiB past
+  `recv_window`, or up to `recv_window` more when it is smaller than that.
+  TLS servers keep the previous read size unless you set `buffer`, because a
+  larger one makes each stalled upload hold much more memory.
+
 ## [0.16.0] - 2026-12-29
 
 ### Added

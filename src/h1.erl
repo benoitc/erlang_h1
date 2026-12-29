@@ -71,6 +71,11 @@
 -export([continue/2]).
 -export([pipeline/2]).
 
+%% Default read buffer of accepted TCP sockets, and the size OTP uses when
+%% none is set.
+-define(H1_READ_BUFFER, 65536).
+-define(OTP_READ_BUFFER, 9216).
+
 -type connection() :: pid().
 -type stream_id() :: non_neg_integer().
 -type headers() :: [{binary(), binary()}].
@@ -133,6 +138,7 @@
     handler := handler(),
     handler_mode => handler_mode(),
     acceptors => pos_integer(),
+    buffer => pos_integer(),
     handshake_timeout => timeout(),
     idle_timeout => timeout(),
     request_timeout => timeout(),
@@ -275,7 +281,7 @@ start_server(Port, Opts) ->
 start_tcp(Port, Opts) ->
     TcpOpts = [binary, {active, false}, {packet, raw},
                {reuseaddr, true}, {backlog, 1024}, {nodelay, true}]
-              ++ socket_addr_opts(Opts),
+              ++ read_buffer_opts(tcp, Opts) ++ socket_addr_opts(Opts),
     case gen_tcp:listen(Port, TcpOpts) of
         {ok, ListenSocket} ->
             {ok, {_, Bound}} = inet:sockname(ListenSocket),
@@ -331,9 +337,34 @@ server_ssl_opts(Cert, Key, Opts) ->
                 {_, _} -> [{cacerts, CACerts}]
             end,
             SslOpts = maps:get(ssl_opts, Opts, []),
-            Base = Defaults ++ Auth ++ socket_addr_opts(Opts),
+            Base = Defaults ++ Auth ++ read_buffer_opts(ssl, Opts)
+                   ++ socket_addr_opts(Opts),
             {ok, merge(Base, SslOpts)}
     end.
+
+%% The user-space read buffer of accepted sockets: the most one socket read
+%% returns. OTP's default (about 9 KiB) turns a 1 MiB upload into more than a
+%% hundred reads, each with its own wakeup and message to the handler.
+%%
+%% With `flow_control => manual' a connection reads up to `recv_window' plus
+%% one read ahead of the handler, so the default follows a smaller window
+%% down, but never below OTP's default.
+%%
+%% TLS keeps OTP's default: the `ssl' process reads up to 100 buffers ahead
+%% on its own (its `internal_active_n'), whether or not we are paused, so
+%% 64 KiB would let one stalled upload hold about 6 MB instead of 900 KB.
+read_buffer_opts(_Transport, #{buffer := N}) when is_integer(N), N > 0 ->
+    [{buffer, N}];
+read_buffer_opts(tcp, #{flow_control := manual, recv_window := W})
+  when W < ?H1_READ_BUFFER ->
+    case W > ?OTP_READ_BUFFER of
+        true -> [{buffer, W}];
+        false -> []
+    end;
+read_buffer_opts(tcp, Opts) when not is_map_key(buffer, Opts) ->
+    [{buffer, ?H1_READ_BUFFER}];
+read_buffer_opts(ssl, Opts) when not is_map_key(buffer, Opts) ->
+    [].
 
 spawn_listener(Transport, ListenSocket, Bound, Opts) ->
     Handler = maps:get(handler, Opts),
@@ -394,7 +425,9 @@ conn_opts(Opts) ->
 %%
 %% The socket must be passive (`{active, false}'): h1 arms it itself, and
 %% bytes an active socket already delivered to the caller's mailbox cannot
-%% be recovered.
+%% be recovered. Its read buffer is left as you set it; put
+%% `{buffer, 65536}' on a TCP listen socket to read large uploads in fewer,
+%% larger chunks, as `start_server/2' does.
 %%
 %% On `{ok, Pid}' the returned process is linked to the caller and owns
 %% the socket: it is the socket's controlling process from that point on,
