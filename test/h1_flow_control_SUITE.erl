@@ -33,6 +33,9 @@
     manual_handler_exit/1,
     manual_pipelined/1,
     manual_request_timeout/1,
+    read_buffer_size/1,
+    manual_large_chunks/1,
+    tls_manual_never_reads/1,
     client_manual_never_reads/1,
     client_manual_consume_content_length/1,
     client_manual_consume_chunked/1,
@@ -53,6 +56,7 @@ all() ->
      manual_consume_chunked, consume_after_end, consume_auto_noop,
      auto_unchanged, manual_early_413, manual_handler_exit,
      manual_pipelined, manual_request_timeout,
+     read_buffer_size, manual_large_chunks, tls_manual_never_reads,
      client_manual_never_reads, client_manual_consume_content_length,
      client_manual_consume_chunked, client_manual_close_delimited,
      client_consume_after_end, client_consume_auto_stream,
@@ -253,6 +257,70 @@ manual_request_timeout(_Config) ->
     end,
     Handler ! stop,
     gen_tcp:close(S).
+
+%% Accepted TCP sockets read 64 KiB at a time. A smaller manual window lowers
+%% that, never below what OTP uses by default, and `buffer' overrides it.
+read_buffer_size(_Config) ->
+    Otp = otp_buffer(),
+    ?assertEqual(65536, accepted_buffer(#{})),
+    ?assertEqual(65536, accepted_buffer(#{flow_control => manual})),
+    ?assertEqual(65536, accepted_buffer(#{flow_control => manual,
+                                          recv_window => 256 * 1024})),
+    ?assertEqual(16384, accepted_buffer(#{flow_control => manual,
+                                          recv_window => 16384})),
+    ?assertEqual(Otp, accepted_buffer(#{flow_control => manual,
+                                        recv_window => 1000})),
+    %% The window is not used on an auto server.
+    ?assertEqual(65536, accepted_buffer(#{recv_window => 16384})),
+    ?assertEqual(32768, accepted_buffer(#{flow_control => manual,
+                                          recv_window => 16384,
+                                          buffer => 32768})).
+
+%% A 1 MiB upload reaches a consuming handler in chunks larger than OTP's
+%% default read, so in far fewer of them.
+manual_large_chunks(_Config) ->
+    {_Ref, Port} = start(#{flow_control => manual}),
+    S = connect(Port),
+    Sender = send_async(S, [post_head(<<"/sizes">>, ?MiB), body(?MiB)]),
+    {200, _} = read_response(S),
+    Sizes = receive {sizes, L} -> L after 2000 -> ct:fail(no_sizes) end,
+    ct:pal("~p chunks, largest ~p", [length(Sizes), lists:max(Sizes)]),
+    ?assertEqual(?MiB, lists:sum(Sizes)),
+    ?assert(lists:max(Sizes) > otp_buffer()),
+    ?assert(length(Sizes) < ?MiB div otp_buffer()),
+    ?assert(sent(Sender, 5000)),
+    gen_tcp:close(S).
+
+%% Over TLS the `ssl' process reads up to 100 buffers ahead of us. The
+%% default buffer keeps a stalled upload near 1 MiB, and `buffer' applies.
+tls_manual_never_reads(Config) ->
+    case os:find_executable("openssl") of
+        false -> {skip, no_openssl};
+        _ -> tls_never_reads(make_cert(?config(priv_dir, Config)))
+    end.
+
+tls_never_reads({Cert, Key}) ->
+    Tls = #{transport => ssl, cert => Cert, key => Key,
+            flow_control => manual},
+    {S, Sender, Handler, Conn} = tls_stalled_upload(Tls),
+    ok = await(fun() -> queued_bytes(Handler, Conn) >= ?WINDOW end, 200),
+    timer:sleep(500),
+    Read = tls_bytes_read(Conn),
+    ct:pal("~p bytes read off the wire", [Read]),
+    ?assert(Read < 2 * ?MiB),
+    timer:sleep(300),
+    ?assertEqual(Read, tls_bytes_read(Conn)),
+    ?assertEqual({ok, [{buffer, otp_buffer()}]},
+                 ssl:getopts(tls_socket(Conn), [buffer])),
+    Handler ! stop,
+    exit(Sender, kill),
+    ssl:close(S),
+    {S2, Sender2, Handler2, Conn2} = tls_stalled_upload(Tls#{buffer => 16384}),
+    ?assertEqual({ok, [{buffer, 16384}]},
+                 ssl:getopts(tls_socket(Conn2), [buffer])),
+    Handler2 ! stop,
+    exit(Sender2, kill),
+    ssl:close(S2).
 
 %% ----------------------------------------------------------------------------
 %% Client cases
@@ -463,9 +531,9 @@ start(Opts) ->
               end,
     %% The 10 MiB bodies are over the default max_body_size (8 MiB).
     {ok, Ref} = h1:start_server(0, maps:merge(#{max_body_size => 64 * ?MiB},
-                                              Opts#{transport => tcp,
-                                                    handler => Handler,
-                                                    acceptors => 1})),
+                                              maps:merge(#{transport => tcp},
+                                                         Opts#{handler => Handler,
+                                                               acceptors => 1}))),
     {Ref, h1:server_port(Ref)}.
 
 route(<<"/never">>, _C, _Id, _Test) ->
@@ -474,6 +542,9 @@ route(<<"/never">>, _C, _Id, _Test) ->
 route(<<"/early">>, C, Id, _Test) ->
     receive go -> ok end,
     h1:respond(C, Id, 413, [], <<"too large">>);
+route(<<"/sizes">>, C, Id, Test) ->
+    Test ! {sizes, chunk_sizes(C, Id)},
+    h1:respond(C, Id, 200, [], <<"ok">>);
 route(<<"/exit">>, _C, _Id, _Test) ->
     receive go -> ok end;
 route(<<"/consume?", Tag/binary>>, C, Id, Test) ->
@@ -501,6 +572,75 @@ consume_loop(C, Id, Test, Tag, Count, Results) ->
     after 10000 ->
         exit(body_timeout)
     end.
+
+%% Read the body, giving back credit, and return the size of each chunk.
+chunk_sizes(C, Id) ->
+    receive
+        {h1_stream, Id, {data, Data, Fin}} ->
+            _ = h1:consume(C, Id, byte_size(Data)),
+            case Fin of
+                true -> [byte_size(Data)];
+                false -> [byte_size(Data) | chunk_sizes(C, Id)]
+            end
+    after 10000 ->
+        exit(body_timeout)
+    end.
+
+%% The read buffer OTP gives a TCP socket when none is asked for.
+otp_buffer() ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}]),
+    {ok, [{buffer, Size}]} = inet:getopts(L, [buffer]),
+    ok = gen_tcp:close(L),
+    Size.
+
+%% The read buffer of a connection accepted by a server started with `Opts'.
+accepted_buffer(Opts) ->
+    {Ref, Port} = start(Opts),
+    S = connect(Port),
+    ok = gen_tcp:send(S, post_head(<<"/never">>, 10)),
+    {Handler, Conn, _Id} = await_handler(),
+    {ok, [{buffer, Size}]} = inet:getopts(conn_socket(Conn), [buffer]),
+    Handler ! stop,
+    gen_tcp:close(S),
+    h1:stop_server(Ref),
+    Size.
+
+%% ----------------------------------------------------------------------------
+%% TLS helpers
+%% ----------------------------------------------------------------------------
+
+make_cert(Dir) ->
+    Cert = filename:join(Dir, "cert.pem"),
+    Key = filename:join(Dir, "key.pem"),
+    _ = os:cmd(lists:flatten(io_lib:format(
+        "openssl req -x509 -newkey rsa:2048 -keyout ~s -out ~s -days 1 "
+        "-nodes -subj /CN=localhost 2>/dev/null", [Key, Cert]))),
+    true = filelib:is_regular(Cert),
+    {Cert, Key}.
+
+%% Start a TLS server and a 10 MiB upload its handler never reads.
+tls_stalled_upload(Opts) ->
+    {_Ref, Port} = start(Opts),
+    {ok, S} = ssl:connect("127.0.0.1", Port,
+                          [binary, {active, false}, {verify, verify_none}]),
+    Test = self(),
+    Wire = iolist_to_binary([post_head(<<"/never">>, 10 * ?MiB),
+                             body(10 * ?MiB)]),
+    Sender = spawn(fun() -> Test ! {sent, self(), ssl:send(S, Wire)} end),
+    {Handler, Conn, _Id} = await_handler(),
+    {S, Sender, Handler, Conn}.
+
+tls_socket(Conn) ->
+    {_StateName, State} = sys:get_state(Conn),
+    {value, Sock} = lists:search(fun(E) ->
+                                     is_tuple(E) andalso
+                                         element(1, E) =:= sslsocket
+                                 end, tuple_to_list(State)),
+    Sock.
+
+tls_bytes_read(Conn) ->
+    {ok, [{recv_oct, N}]} = ssl:getstat(tls_socket(Conn), [recv_oct]),
+    N.
 
 %% ----------------------------------------------------------------------------
 %% Client helpers

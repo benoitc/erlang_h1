@@ -348,6 +348,11 @@ Notes:
 - Count the body bytes you received, never framing or trailers.
 - `consume/3` returns `{error, unknown_stream}` once the body has ended (as on
   the last chunk above), and `ok` without doing anything on an `auto` server.
+- The server can read one socket buffer past the window. That is 64 KiB by
+  default over TCP, or `recv_window` when you set a smaller one. Over TLS,
+  Erlang's `ssl` also reads up to 100 buffers ahead (about 900 KiB with its
+  default buffer), so a larger `buffer` costs that much more memory for each
+  stalled upload.
 - The window covers one request at a time and resets when its body ends. While
   the server is paused, the next pipelined request is not read.
 - A paused request is still bounded by `request_timeout` and `idle_timeout`:
@@ -477,6 +482,9 @@ because the handshake already happened. Notes:
   the process it returns.
 - Hand it a passive socket (`{active, false}`). h1 arms the socket itself, and
   bytes an active socket already delivered to your mailbox are lost.
+- h1 keeps the socket's read buffer as you set it. Put `{buffer, 65536}` on a
+  TCP listen socket to read large uploads in fewer, larger chunks, as
+  `start_server/2` does.
 - That process is **linked to the caller**: killing the caller closes the
   connection, and the connection closing does not kill the caller.
 - The connection is not tracked by any listener, so `h1:stop_server/1` does not
@@ -713,6 +721,7 @@ socket returned by `h1:accept_upgrade/3` or `h1:accept_connect/3`, and returns
   verify                 => verify_none | verify_peer, %% default: verify_none
   handler                := fun(...) | module(),       %% required
   acceptors              => pos_integer(),             %% default: erlang:system_info(schedulers)
+  buffer                 => pos_integer(),             %% socket read size; default: 65_536 over tcp, OTP's over ssl
   handshake_timeout      => timeout(),                 %% default: 30_000
   idle_timeout           => timeout() | infinity,
   request_timeout        => timeout() | infinity,
