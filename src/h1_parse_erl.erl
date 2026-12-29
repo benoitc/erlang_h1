@@ -355,6 +355,30 @@ parse_header_step(#h1_parser{} = St) ->
 %% Locate the line terminator within the remaining header-block budget
 %% first so coalesced body (or pipelined) bytes after the headers do not
 %% count against max_header_block_size.
+%%
+%% Invariant: `header_bytes' counts only original wire bytes already
+%% removed from `buffer'. When `folded_line' holds a completed line
+%% awaiting obs-fold lookahead, its wire bytes are already counted in
+%% `header_bytes' and are never placed back into `buffer'.
+parse_header_line(#h1_parser{folded_line = Line, buffer = <<>>,
+                             header_bytes = HB,
+                             max_header_block_size = Max} = St)
+    when Line =/= undefined ->
+    case HB >= Max of
+        true  -> {error, header_block_too_large};
+        false -> {more, St}
+    end;
+parse_header_line(#h1_parser{folded_line = Line,
+                             buffer = <<$\s, _/binary>> = B} = St)
+    when Line =/= undefined ->
+    obs_fold(Line, B, St#h1_parser{folded_line = undefined});
+parse_header_line(#h1_parser{folded_line = Line,
+                             buffer = <<$\t, _/binary>> = B} = St)
+    when Line =/= undefined ->
+    obs_fold(Line, B, St#h1_parser{folded_line = undefined});
+parse_header_line(#h1_parser{folded_line = Line, buffer = B} = St)
+    when Line =/= undefined ->
+    emit_header_line(Line, B, St#h1_parser{folded_line = undefined});
 parse_header_line(#h1_parser{header_bytes = HB,
                              max_header_block_size = Max})
     when HB >= Max ->
@@ -371,7 +395,7 @@ parse_header_line(#h1_parser{buffer = B, header_bytes = HB,
     end,
     case Match of
         nomatch ->
-            case BufLen > Remaining of
+            case BufLen >= Remaining of
                 true  -> {error, header_block_too_large};
                 false -> {more, St}
             end;
@@ -392,15 +416,32 @@ line_before_lf(B, Pos) ->
 
 %% End of headers — enforce RFC 9112 §6.1 (CL + TE).
 dispatch_header_line(<<>>, Rest, St) ->
-    case finalize_headers(St#h1_parser{buffer = Rest, state = on_body}) of
+    case finalize_headers(St#h1_parser{buffer = Rest,
+                                       state = on_body,
+                                       folded_line = undefined}) of
         {ok, St1} -> {headers_complete, St1};
         {error, _} = E -> E
     end;
+dispatch_header_line(_Line, _Rest,
+                     #h1_parser{header_bytes = HB,
+                                max_header_block_size = Max})
+    when HB >= Max ->
+    %% A non-empty line already exhausted the header-block budget, leaving
+    %% no room for the terminating empty line.
+    {error, header_block_too_large};
+dispatch_header_line(Line, <<>>, St) ->
+    %% Hold the completed line until at least one following byte arrives so
+    %% a continuation line starting with SP/HTAB folds identically across
+    %% any socket segment boundary (RFC 9112 §5.2).
+    {more, St#h1_parser{folded_line = Line, buffer = <<>>}};
 dispatch_header_line(Line, <<$\s, _/binary>> = Rest, St) ->
     obs_fold(Line, Rest, St);
 dispatch_header_line(Line, <<$\t, _/binary>> = Rest, St) ->
     obs_fold(Line, Rest, St);
 dispatch_header_line(Line, Rest, St) ->
+    emit_header_line(Line, Rest, St).
+
+emit_header_line(Line, Rest, St) ->
     case split_header(Line) of
         {ok, Key0, Value} ->
             MaxName = St#h1_parser.max_header_name_size,
@@ -425,10 +466,13 @@ dispatch_header_line(Line, Rest, St) ->
             {error, R}
     end.
 
-%% RFC 9112 §5.3: accept obs-fold by rewriting the leading whitespace to a
+%% RFC 9112 §5.2: accept obs-fold by rewriting the leading whitespace to a
 %% single space, re-checking the folded value against max_header_value_size
 %% and bounding the continuation line against max_header_block_size without
 %% scanning or copying any body bytes coalesced after the headers.
+%% When the continuation line is incomplete, keep `Line' in `folded_line'
+%% and leave only the unconsumed continuation bytes in `buffer' so every
+%% original wire byte is counted in `header_bytes' exactly once.
 obs_fold(Line, Rest, #h1_parser{header_bytes = HB,
                                 max_header_block_size = MaxBlock,
                                 max_header_value_size = MaxVal,
@@ -457,14 +501,18 @@ obs_fold(Line, Rest, #h1_parser{header_bytes = HB,
                         St#h1_parser{header_bytes = HB + ContBytes})
             end;
         nomatch ->
+            TrailingCR = case TailLen > 0 andalso
+                              binary:at(Tail, TailLen - 1) =:= $\r of
+                true  -> 1;
+                false -> 0
+            end,
             if
-                HB + byte_size(Rest) > MaxBlock ->
+                HB + byte_size(Rest) >= MaxBlock ->
                     {error, header_block_too_large};
-                byte_size(Line) + 1 + TailLen > MaxLine ->
+                byte_size(Line) + 1 + TailLen - TrailingCR > MaxLine ->
                     {error, header_value_too_long};
                 true ->
-                    Folded = <<Line/binary, $\s, Tail/binary>>,
-                    {more, St#h1_parser{buffer = Folded}}
+                    {more, St#h1_parser{folded_line = Line, buffer = Rest}}
             end
     end.
 
@@ -718,7 +766,8 @@ transfer_decode(Data, #h1_parser{
                                             state = on_trailers,
                                             body_state = done,
                                             header_count = 0,
-                                            header_bytes = 0});
+                                            header_bytes = 0,
+                                            folded_line = undefined});
         more ->
             {more, St#h1_parser{buffer = Data}, Buf};
         {more, TS2} ->
@@ -855,6 +904,12 @@ read_chunk(Data, Size) ->
 %% Trailers (after the final 0-size chunk)
 %% ----------------------------------------------------------------------------
 
+parse_trailer_step(#h1_parser{folded_line = Line} = St)
+    when Line =/= undefined ->
+    %% A completed trailer line is awaiting obs-fold lookahead: resolve it
+    %% before checking for the terminating empty line so a trailing CRLF
+    %% cannot drop the pending trailer.
+    parse_trailer_line(St);
 parse_trailer_step(#h1_parser{buffer = B, header_bytes = HB,
                               max_header_block_size = Max} = St) ->
     case match_crlf_prefix(B) of
@@ -871,19 +926,22 @@ parse_trailer_step(#h1_parser{buffer = B, header_bytes = HB,
         more ->
             {more, St#h1_parser{state = on_trailers}, <<>>};
         no ->
-            case parse_header_line(St#h1_parser{state = on_trailers}) of
-                {headers_complete, St1} ->
-                    {done, St1#h1_parser.buffer};
-                {header, {K, V}, St1} ->
-                    %% RFC 9110 §6.5.1: a handful of fields MUST NOT
-                    %% appear in trailers. K is already lowercased.
-                    case forbidden_trailer(K) of
-                        true  -> {error, forbidden_trailer};
-                        false -> {trailer, {K, V}, St1}
-                    end;
-                Other ->
-                    Other
-            end
+            parse_trailer_line(St)
+    end.
+
+parse_trailer_line(St) ->
+    case parse_header_line(St#h1_parser{state = on_trailers}) of
+        {headers_complete, St1} ->
+            {done, St1#h1_parser.buffer};
+        {header, {K, V}, St1} ->
+            %% RFC 9110 §6.5.1: a handful of fields MUST NOT
+            %% appear in trailers. K is already lowercased.
+            case forbidden_trailer(K) of
+                true  -> {error, forbidden_trailer};
+                false -> {trailer, {K, V}, St1}
+            end;
+        Other ->
+            Other
     end.
 
 forbidden_trailer(<<"content-length">>)       -> true;

@@ -90,12 +90,14 @@
 %% - `spawn' (default): spawns a per-request process and forwards body/trailer/
 %%   reset events as `{h1_stream, StreamId, Event}'.
 %% - `inline': invokes the handler directly inside the per-connection
-%%   `h1_server' process without spawning an intermediate process. The inline
-%%   handler may consume `{h1, Conn, {data | trailers | stream_reset, StreamId, ...}}'
-%%   messages directly, or spawn its own per-request worker `Pid' and return
-%%   `{h1_stream, Pid}' / `{h1_stream, Pid, MRef}' (for `{h1_stream, StreamId, ...}'
-%%   forwarding) or `{h1, Pid}' / `{h1, Pid, MRef}' (for raw `{h1, Conn, ...}'
-%%   forwarding).
+%%   `h1_server' process without spawning an intermediate process. A direct
+%%   inline handler consumes `{h1, Conn, {data | trailers | stream_reset, StreamId, ...}}'
+%%   messages selectively for its `StreamId' (stopping promptly on
+%%   `{stream_reset, StreamId, Reason}' and leaving `{h1, Conn, {closed, _}}'
+%%   and `{'EXIT', _, _}' untouched for `h1_server'), or spawns its own
+%%   per-request worker `Pid' and returns `{h1_stream, Pid}' /
+%%   `{h1_stream, Pid, MRef}' (for `{h1_stream, StreamId, ...}' forwarding)
+%%   or `{h1, Pid}' / `{h1, Pid, MRef}' (for raw `{h1, Conn, ...}' forwarding).
 -type handler_mode() :: spawn | inline.
 
 -type handler() ::
@@ -398,7 +400,8 @@ conn_opts(Opts) ->
 %% the socket: it is the socket's controlling process from that point on,
 %% and closes it when it exits (unless the socket was handed off by
 %% Upgrade or CONNECT). Killing the caller therefore closes the
-%% connection. These connections belong to no listener, so
+%% connection immediately (including while a direct `handler_mode => inline'
+%% handler is executing). These connections belong to no listener, so
 %% `stop_server/1' does not close them.
 %%
 %% ```
@@ -412,8 +415,10 @@ serve_socket(Socket, Opts) ->
     case maps:find(handler, Opts) of
         {ok, Handler} ->
             Transport = h1_connection:transport_of(Socket),
-            ServerOpts = (maps:with([handler_mode], Opts))#{caller => self()},
-            Args = [Socket, Transport, Handler, conn_opts(Opts), ServerOpts],
+            Caller = self(),
+            ConnOpts = (conn_opts(Opts))#{caller => Caller},
+            ServerOpts = (maps:with([handler_mode], Opts))#{caller => Caller},
+            Args = [Socket, Transport, Handler, ConnOpts, ServerOpts],
             Pid = proc_lib:spawn_link(h1_server, init_serve, Args),
             case transfer_socket(Transport, Socket, Pid) of
                 ok ->

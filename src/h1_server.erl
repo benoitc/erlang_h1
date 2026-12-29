@@ -31,11 +31,33 @@
 %%       `h1_server' process without spawning an intermediate process. An
 %%       inline handler may:
 %%       <ol>
-%%         <li>Handle the request synchronously (consuming any
-%%             `{h1, Conn, {data | trailers | stream_reset, StreamId, ...}}'
-%%             messages directly from its own mailbox, leaving `{'EXIT', _, _}'
-%%             messages untouched for `h1_server') and return any other term
-%%             such as `ok'.</li>
+%%         <li>Handle the request synchronously inside `h1_server' (direct
+%%             inline mode) and return any term other than the delegation
+%%             tuples below (such as `ok').
+%%             <ul>
+%%               <li><b>Mailbox contract:</b> read body, trailer and reset
+%%                   events selectively for the current `StreamId' as
+%%                   `{h1, Conn, {data, StreamId, Data, End}}',
+%%                   `{h1, Conn, {trailers, StreamId, Trailers}}', and
+%%                   `{h1, Conn, {stream_reset, StreamId, Reason}}'. Always
+%%                   match `{stream_reset, StreamId, Reason}' and return
+%%                   promptly so peer disconnects, request timeouts, mid-body
+%%                   parse errors, `h1:stop_server/1', and `h1:serve_socket/2'
+%%                   caller exits unblock the handler cleanly.</li>
+%%               <li><b>Leave connection signals untouched:</b> do not match
+%%                   catch-all clauses that consume `{h1, Conn, {closed, _}}',
+%%                   `{h1, Conn, {upgraded | connected, ...}}', or
+%%                   `{'EXIT', _, _}'; `h1_server' handles them once the
+%%                   handler returns (and also checks connection/caller
+%%                   liveness before re-entering its idle wait).</li>
+%%               <li><b>Lifecycle under `h1:serve_socket/2':</b>
+%%                   `h1_connection' monitors the caller directly, so caller
+%%                   death closes the socket immediately and delivers
+%%                   `{h1, Conn, {stream_reset, StreamId, caller_down}}' even
+%%                   while a direct inline handler is running (unless the
+%%                   socket was already handed off via Upgrade or CONNECT).</li>
+%%             </ul>
+%%         </li>
 %%         <li>Spawn its own per-request worker `Pid' (avoiding double-spawn
 %%             in embedders such as Livery) and return `{h1_stream, Pid}' /
 %%             `{h1_stream, Pid, MRef}' (to have `h1_server' monitor `Pid' and
@@ -84,11 +106,14 @@ init_serve(Socket, Transport, Handler, ConnOpts, ServerOpts) ->
     %% the caller's own exit is handled in connection_loop_idle/1 and
     %% connection_loop/1.
     process_flag(trap_exit, true),
+    Parent = maps:get(caller, ServerOpts, undefined),
     receive
         {h1_server, socket_ready} ->
             run_connection(Socket, Transport, Handler, ConnOpts, ServerOpts);
         {h1_server, transfer_failed} ->
-            ok
+            ok;
+        {'EXIT', Parent, _Reason} when Parent =/= undefined ->
+            close(Transport, Socket)
     after 5000 ->
         close(Transport, Socket)
     end.
@@ -226,7 +251,10 @@ connection_loop_idle(#srv{conn = Conn, parent = Parent} = Srv) ->
 %% that handler may have cancelled it or closed the connection before
 %% exiting — check `h1_connection:stream_open/2' for queued requests, then
 %% transition to `connection_loop_idle/1' once the mailbox is drained.
-connection_loop(#srv{conn = Conn, parent = Parent} = Srv) ->
+connection_loop(Srv) ->
+    connection_loop(Srv, false).
+
+connection_loop(#srv{conn = Conn, parent = Parent} = Srv, CheckAlive) ->
     receive
         {h1, Conn, {request, StreamId, Method, Path, Headers}} ->
             dispatch(StreamId, Method, Path, Headers, Srv, true);
@@ -247,9 +275,28 @@ connection_loop(#srv{conn = Conn, parent = Parent} = Srv) ->
         {'EXIT', Parent, _Reason} when Parent =/= undefined ->
             close_connection(Conn);
         _Other ->
-            connection_loop(Srv)
+            connection_loop(Srv, CheckAlive)
     after 0 ->
-        connection_loop_idle(Srv)
+        case CheckAlive of
+            true  -> maybe_idle_after_inline(Srv);
+            false -> connection_loop_idle(Srv)
+        end
+    end.
+
+%% Guard against a direct inline handler that accidentally drained `{closed, _}'
+%% or `{'EXIT', _, _}' from its mailbox before returning: never block in
+%% `connection_loop_idle/1' once the connection or serve_socket caller is gone.
+maybe_idle_after_inline(#srv{conn = Conn, parent = Parent} = Srv) ->
+    case erlang:is_process_alive(Conn) of
+        false ->
+            ok;
+        true when Parent =/= undefined ->
+            case erlang:is_process_alive(Parent) of
+                true  -> connection_loop_idle(Srv);
+                false -> close_connection(Conn)
+            end;
+        true ->
+            connection_loop_idle(Srv)
     end.
 
 dispatch(StreamId, Method, Path, Headers, Srv, true) ->
@@ -257,12 +304,31 @@ dispatch(StreamId, Method, Path, Headers, Srv, true) ->
         true  -> run_handler(StreamId, Method, Path, Headers, Srv);
         false -> connection_loop(Srv)
     end;
-dispatch(StreamId, Method, Path, Headers, Srv, false) ->
-    run_handler(StreamId, Method, Path, Headers, Srv).
+dispatch(StreamId, Method, Path, Headers,
+         #srv{conn = Conn, parent = Parent} = Srv, false) ->
+    %% Zero-IPC check: same-read parser errors never emit `{request, ...}' at
+    %% all, and any subsequent-read abort/disconnect already queued a reset,
+    %% close, or exit signal in this mailbox ahead of dispatch.
+    case stream_status(Conn, StreamId, Parent) of
+        open        -> run_handler(StreamId, Method, Path, Headers, Srv);
+        reset       -> connection_loop(Srv);
+        closed      -> ok;
+        parent_down -> close_connection(Conn)
+    end.
+
+stream_status(Conn, StreamId, Parent) ->
+    receive
+        {h1, Conn, {stream_reset, StreamId, _}} -> reset;
+        {h1, Conn, {closed, _}}                 -> closed;
+        {'EXIT', Conn, _}                       -> closed;
+        {'EXIT', Parent, _} when Parent =/= undefined -> parent_down
+    after 0 ->
+        open
+    end.
 
 run_handler(StreamId, Method, Path, Headers, #srv{mode = spawn} = Srv) ->
     {Pid, MRef} = start_handler(StreamId, Method, Path, Headers, Srv),
-    pump(Srv, Pid, MRef, StreamId, h1_stream, false, false);
+    pump(Srv, Pid, MRef, StreamId, h1_stream, false, false, false);
 run_handler(StreamId, Method, Path, Headers,
             #srv{mode = inline, conn = Conn} = Srv) ->
     Result =
@@ -279,17 +345,17 @@ run_handler(StreamId, Method, Path, Headers,
     case Result of
         {ok, {h1_stream, Pid}} when is_pid(Pid) ->
             MRef = erlang:monitor(process, Pid),
-            pump(Srv, Pid, MRef, StreamId, h1_stream, false, true);
+            pump(Srv, Pid, MRef, StreamId, h1_stream, false, false, true);
         {ok, {h1_stream, Pid, MRef}} when is_pid(Pid), is_reference(MRef) ->
-            pump(Srv, Pid, MRef, StreamId, h1_stream, false, true);
+            pump(Srv, Pid, MRef, StreamId, h1_stream, false, false, true);
         {ok, {h1, Pid}} when is_pid(Pid) ->
             MRef = erlang:monitor(process, Pid),
-            pump(Srv, Pid, MRef, StreamId, h1, false, true);
+            pump(Srv, Pid, MRef, StreamId, h1, false, false, true);
         {ok, {h1, Pid, MRef}} when is_pid(Pid), is_reference(MRef) ->
-            pump(Srv, Pid, MRef, StreamId, h1, false, true);
+            pump(Srv, Pid, MRef, StreamId, h1, false, false, true);
         _ ->
             maybe_release_window_inline(Srv, StreamId),
-            connection_loop(Srv)
+            connection_loop(Srv, true)
     end.
 
 close_connection(Conn) ->
@@ -297,17 +363,20 @@ close_connection(Conn) ->
     ok.
 
 pump(#srv{conn = Conn, parent = Parent} = Srv,
-     Pid, MRef, StreamId, EventFmt, Ended, FailOnCrash) ->
+     Pid, MRef, StreamId, EventFmt, Ended, ResetSent, FailOnCrash) ->
     receive
         {h1, Conn, {data, StreamId, Data, End}} ->
             forward_event(EventFmt, Pid, Conn, StreamId, {data, Data, End}),
-            pump(Srv, Pid, MRef, StreamId, EventFmt, Ended orelse End, FailOnCrash);
+            pump(Srv, Pid, MRef, StreamId, EventFmt, Ended orelse End,
+                 ResetSent, FailOnCrash);
         {h1, Conn, {trailers, StreamId, T}} ->
             forward_event(EventFmt, Pid, Conn, StreamId, {trailers, T}),
-            pump(Srv, Pid, MRef, StreamId, EventFmt, true, FailOnCrash);
+            pump(Srv, Pid, MRef, StreamId, EventFmt, true,
+                 ResetSent, FailOnCrash);
         {h1, Conn, {stream_reset, StreamId, R}} ->
             forward_event(EventFmt, Pid, Conn, StreamId, {stream_reset, R}),
-            pump(Srv, Pid, MRef, StreamId, EventFmt, true, FailOnCrash);
+            pump(Srv, Pid, MRef, StreamId, EventFmt, true,
+                 true, FailOnCrash);
         {'DOWN', MRef, process, Pid, Reason} ->
             case FailOnCrash andalso Reason =/= normal andalso Reason =/= shutdown of
                 true  -> h1:internal_error(Conn, StreamId);
@@ -317,21 +386,27 @@ pump(#srv{conn = Conn, parent = Parent} = Srv,
             connection_loop(Srv);
         {h1, Conn, {closed, Reason}} ->
             %% Connection gone mid-stream: unblock the handler (which may be
-            %% waiting for the next body chunk) before exiting.
-            forward_event(EventFmt, Pid, Conn, StreamId, {stream_reset, Reason}),
+            %% waiting for the next body chunk) if it was not already reset.
+            maybe_forward_reset(ResetSent, EventFmt, Pid, Conn, StreamId, Reason),
             ok;
         {'EXIT', Conn, Reason} ->
-            forward_event(EventFmt, Pid, Conn, StreamId, {stream_reset, Reason}),
+            maybe_forward_reset(ResetSent, EventFmt, Pid, Conn, StreamId, Reason),
             ok;
         {'EXIT', Parent, Reason} when Parent =/= undefined ->
             %% Caller of `h1:serve_socket/2' gone mid-stream: unblock the
             %% handler, then close the connection.
-            forward_event(EventFmt, Pid, Conn, StreamId, {stream_reset, Reason}),
+            maybe_forward_reset(ResetSent, EventFmt, Pid, Conn, StreamId, Reason),
             close_connection(Conn);
         {'EXIT', Pid, _Reason} ->
             %% Delegated worker was spawned with spawn_link: wait for 'DOWN'.
-            pump(Srv, Pid, MRef, StreamId, EventFmt, Ended, FailOnCrash)
+            pump(Srv, Pid, MRef, StreamId, EventFmt, Ended,
+                 ResetSent, FailOnCrash)
     end.
+
+maybe_forward_reset(true, _EventFmt, _Pid, _Conn, _StreamId, _Reason) ->
+    ok;
+maybe_forward_reset(false, EventFmt, Pid, Conn, StreamId, Reason) ->
+    forward_event(EventFmt, Pid, Conn, StreamId, {stream_reset, Reason}).
 
 -spec forward_event(event_format(), pid(), pid(), h1:stream_id(), term()) -> ok.
 forward_event(h1_stream, Pid, _Conn, StreamId, Event) ->

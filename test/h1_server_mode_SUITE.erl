@@ -32,7 +32,20 @@
     inline_worker_manual_flow_control_exit/1,
     inline_worker_serve_socket_caller_death/1,
     cancelled_queued_pipelined_request_not_run_spawn/1,
-    cancelled_queued_pipelined_request_not_run_inline/1
+    cancelled_queued_pipelined_request_not_run_inline/1,
+    rejected_same_read_skips_handler_spawn/1,
+    rejected_same_read_skips_handler_inline/1,
+    rejected_pipelined_second_request_skips_handler_spawn/1,
+    rejected_pipelined_second_request_skips_handler_inline/1,
+    rejected_second_read_resets_inline_handler/1,
+    inline_direct_peer_disconnect_resets_and_exits/1,
+    inline_direct_request_timeout_resets_and_exits/1,
+    inline_direct_stop_server_resets_and_exits/1,
+    inline_direct_serve_socket_caller_death_closes_immediately/1,
+    inline_direct_serve_socket_handover_survives_caller_death/1,
+    inline_direct_swallowed_closed_does_not_orphan/1,
+    inline_direct_accept_upgrade/1,
+    raw_socket_obs_fold_split_at_exact_limit/1
 ]).
 
 all() ->
@@ -51,7 +64,20 @@ all() ->
             inline_worker_manual_flow_control_exit,
             inline_worker_serve_socket_caller_death,
             cancelled_queued_pipelined_request_not_run_spawn,
-            cancelled_queued_pipelined_request_not_run_inline],
+            cancelled_queued_pipelined_request_not_run_inline,
+            rejected_same_read_skips_handler_spawn,
+            rejected_same_read_skips_handler_inline,
+            rejected_pipelined_second_request_skips_handler_spawn,
+            rejected_pipelined_second_request_skips_handler_inline,
+            rejected_second_read_resets_inline_handler,
+            inline_direct_peer_disconnect_resets_and_exits,
+            inline_direct_request_timeout_resets_and_exits,
+            inline_direct_stop_server_resets_and_exits,
+            inline_direct_serve_socket_caller_death_closes_immediately,
+            inline_direct_serve_socket_handover_survives_caller_death,
+            inline_direct_swallowed_closed_does_not_orphan,
+            inline_direct_accept_upgrade,
+            raw_socket_obs_fold_split_at_exact_limit],
     case os:find_executable("openssl") of
         false -> Base;
         _ -> [arity6_spawn_mtls_peercert | Base]
@@ -566,6 +592,552 @@ cancelled_queued_pipelined_probe(Mode) ->
         gen_tcp:close(Sock)
     after
         h1:stop_server(Ref)
+    end.
+
+%% ----------------------------------------------------------------------------
+%% Finding 1 regressions: rejected requests must never invoke handlers
+%% ----------------------------------------------------------------------------
+
+rejected_same_read_skips_handler_spawn(_Config) ->
+    rejected_same_read_probe(spawn).
+
+rejected_same_read_skips_handler_inline(_Config) ->
+    rejected_same_read_probe(inline).
+
+rejected_same_read_probe(Mode) ->
+    Test = self(),
+    Handler = fun(Conn, Id, _M, Path, _Hs) ->
+        Test ! {handler_invoked, Path},
+        h1:respond(Conn, Id, 200, [], <<"should_not_run">>)
+    end,
+    {ok, Ref} = h1:start_server(0, #{transport => tcp,
+                                     handler => Handler,
+                                     handler_mode => Mode,
+                                     max_body_size => 64,
+                                     max_header_block_size => 128,
+                                     early_response_drain => 0,
+                                     acceptors => 1}),
+    Port = h1:server_port(Ref),
+    try
+        Cases = [
+            %% Content-Length body exceeding max_body_size in same read -> 413
+            {<<"/cl_big">>, 413,
+             <<"POST /cl_big HTTP/1.1\r\nhost: x\r\ncontent-length: 200\r\n\r\n",
+               (binary:copy(<<"x">>, 200))/binary>>},
+            %% Single oversized chunk in same read -> 413
+            {<<"/chunk_big">>, 413,
+             <<"POST /chunk_big HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n"
+               "50\r\n", (binary:copy(<<"y">>, 80))/binary, "\r\n0\r\n\r\n">>},
+            %% Two chunks totaling > 64 bytes in same read -> 413
+            {<<"/chunk_two">>, 413,
+             <<"POST /chunk_two HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n"
+               "28\r\n", (binary:copy(<<"a">>, 40))/binary, "\r\n"
+               "28\r\n", (binary:copy(<<"b">>, 40))/binary, "\r\n0\r\n\r\n">>},
+            %% Malformed chunk size in same read -> 400
+            {<<"/bad_chunk">>, 400,
+             <<"POST /bad_chunk HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n"
+               "zz\r\n">>},
+            %% Forbidden trailer in same read -> 400
+            {<<"/bad_tr">>, 400,
+             <<"POST /bad_tr HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n"
+               "1\r\na\r\n0\r\nhost: evil\r\n\r\n">>},
+            %% Oversized trailer block in same read -> 431
+            {<<"/big_tr">>, 431,
+             <<"POST /big_tr HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n"
+               "1\r\na\r\n0\r\nx-big: ", (binary:copy(<<"t">>, 150))/binary, "\r\n\r\n">>}
+        ],
+        lists:foreach(fun({Label, ExpectedStatus, Wire}) ->
+            Sock = connect_tcp(Port),
+            ok = gen_tcp:send(Sock, Wire),
+            {closed, RawResp} = recv_all(Sock),
+            gen_tcp:close(Sock),
+            StatusBin = integer_to_binary(ExpectedStatus),
+            Prefix = <<"HTTP/1.1 ", StatusBin/binary, " ">>,
+            ?assertMatch({Label, {0, _}}, {Label, binary:match(RawResp, Prefix)}),
+            ?assertNotEqual(nomatch, binary:match(RawResp, <<"connection: close\r\n">>)),
+            receive
+                {handler_invoked, Path} ->
+                    ct:fail({handler_invoked_on_rejected_request, Mode, Label, Path})
+            after 150 ->
+                ok
+            end
+        end, Cases)
+    after
+        h1:stop_server(Ref)
+    end.
+
+rejected_pipelined_second_request_skips_handler_spawn(_Config) ->
+    rejected_pipelined_second_probe(spawn).
+
+rejected_pipelined_second_request_skips_handler_inline(_Config) ->
+    rejected_pipelined_second_probe(inline).
+
+rejected_pipelined_second_probe(Mode) ->
+    Test = self(),
+    Handler = fun(Conn, Id, _M, Path, _Hs) ->
+        Test ! {ran, Path},
+        h1:respond(Conn, Id, 200, [], Path)
+    end,
+    {ok, Ref} = h1:start_server(0, #{transport => tcp,
+                                     handler => Handler,
+                                     handler_mode => Mode,
+                                     max_body_size => 32,
+                                     early_response_drain => 0,
+                                     acceptors => 1}),
+    try
+        Sock = connect_tcp(h1:server_port(Ref)),
+        Req1 = req(<<"/first">>),
+        Req2 = <<"POST /second HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\n",
+                 (binary:copy(<<"z">>, 100))/binary>>,
+        ok = gen_tcp:send(Sock, [Req1, Req2]),
+        {closed, Raw} = recv_all(Sock),
+        Exp1 = resp(<<"/first">>),
+        Exp1Len = byte_size(Exp1),
+        ?assertMatch(<<Exp1:Exp1Len/binary, "HTTP/1.1 413 ", _/binary>>, Raw),
+        receive {ran, <<"/first">>} -> ok after 5000 -> ct:fail(first_not_run) end,
+        receive {ran, <<"/second">>} -> ct:fail({rejected_second_ran, Mode})
+        after 200 -> ok
+        end,
+        gen_tcp:close(Sock)
+    after
+        h1:stop_server(Ref)
+    end.
+
+%% Mid-body max_body_size breach on packet #2 sends 413 AND delivers
+%% `{stream_reset, Id, body_too_large}' immediately to a direct inline handler
+%% so it unblocks without hanging for the lingering close timeout.
+rejected_second_read_resets_inline_handler(_Config) ->
+    Test = self(),
+    Handler = fun(Conn, Id, _M, _P, _Hs) ->
+        Test ! {srv_pid, self()},
+        receive
+            {h1, Conn, {data, Id, <<"part1">>, false}} ->
+                Test ! got_part1,
+                receive
+                    {h1, Conn, {stream_reset, Id, Reason}} ->
+                        Test ! {inline_reset, Reason}
+                after 3000 ->
+                    Test ! inline_reset_timeout
+                end
+        after 3000 ->
+            Test ! no_part1
+        end
+    end,
+    {ok, Ref} = h1:start_server(0, #{transport => tcp,
+                                     handler => Handler,
+                                     handler_mode => inline,
+                                     max_body_size => 64,
+                                     early_response_drain => {infinity, 10000},
+                                     acceptors => 1}),
+    try
+        Sock = connect_tcp(h1:server_port(Ref)),
+        ok = gen_tcp:send(Sock,
+            <<"POST /two_reads HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\npart1">>),
+        SrvPid = receive {srv_pid, P} -> P after 5000 -> ct:fail(no_srv) end,
+        MRef = erlang:monitor(process, SrvPid),
+        receive got_part1 -> ok after 5000 -> ct:fail(no_part1) end,
+        %% Packet #2 breaches max_body_size (5 + 95 = 100 > 64)
+        ok = gen_tcp:send(Sock, binary:copy(<<"x">>, 95)),
+        receive
+            {inline_reset, Reason} -> ?assertEqual(body_too_large, Reason)
+        after 3000 ->
+            ct:fail(inline_handler_did_not_unblock)
+        end,
+        {closed, Raw} = recv_all(Sock),
+        ?assertMatch({0, _}, binary:match(Raw, <<"HTTP/1.1 413 ">>)),
+        gen_tcp:close(Sock),
+        receive {'DOWN', MRef, process, SrvPid, _} -> ok
+        after 3000 -> ct:fail(srv_orphaned)
+        end
+    after
+        h1:stop_server(Ref)
+    end.
+
+%% ----------------------------------------------------------------------------
+%% Finding 2 regressions: direct inline handler lifecycle & serve_socket cleanup
+%% ----------------------------------------------------------------------------
+
+inline_direct_peer_disconnect_resets_and_exits(_Config) ->
+    Test = self(),
+    Handler = fun(Conn, Id, _M, _P, _Hs) ->
+        Test ! {srv_pid, self()},
+        receive
+            {h1, Conn, {data, Id, <<"head">>, false}} ->
+                Test ! ready_for_disconnect,
+                receive
+                    {h1, Conn, {stream_reset, Id, Reason}} ->
+                        Test ! {reset_reason, Reason}
+                after 3000 ->
+                    Test ! inline_blocked
+                end
+        after 3000 ->
+            Test ! no_first_chunk
+        end
+    end,
+    {ok, Ref} = h1:start_server(0, #{transport => tcp,
+                                     handler => Handler,
+                                     handler_mode => inline,
+                                     acceptors => 1}),
+    try
+        Sock = connect_tcp(h1:server_port(Ref)),
+        ok = gen_tcp:send(Sock,
+            <<"POST /upload HTTP/1.1\r\nhost: x\r\ncontent-length: 10000\r\n\r\nhead">>),
+        SrvPid = receive {srv_pid, P} -> P after 5000 -> ct:fail(no_srv) end,
+        MRef = erlang:monitor(process, SrvPid),
+        receive ready_for_disconnect -> ok after 5000 -> ct:fail(not_ready) end,
+        ok = gen_tcp:close(Sock),
+        receive
+            {reset_reason, R} -> ?assertEqual(peer_closed, R);
+            Other -> ct:fail({unexpected, Other})
+        after 3000 ->
+            ct:fail(no_reset_on_disconnect)
+        end,
+        receive {'DOWN', MRef, process, SrvPid, _} -> ok
+        after 3000 -> ct:fail(srv_orphaned_after_disconnect)
+        end
+    after
+        h1:stop_server(Ref)
+    end.
+
+inline_direct_request_timeout_resets_and_exits(_Config) ->
+    Test = self(),
+    Handler = fun(Conn, Id, _M, _P, _Hs) ->
+        Test ! {srv_pid, self()},
+        receive
+            {h1, Conn, {data, Id, <<"slow">>, false}} ->
+                receive
+                    {h1, Conn, {stream_reset, Id, Reason}} ->
+                        Test ! {reset_reason, Reason}
+                after 3000 ->
+                    Test ! inline_blocked
+                end
+        after 3000 ->
+            Test ! no_first_chunk
+        end
+    end,
+    {ok, Ref} = h1:start_server(0, #{transport => tcp,
+                                     handler => Handler,
+                                     handler_mode => inline,
+                                     request_timeout => 250,
+                                     acceptors => 1}),
+    try
+        Sock = connect_tcp(h1:server_port(Ref)),
+        ok = gen_tcp:send(Sock,
+            <<"POST /slow HTTP/1.1\r\nhost: x\r\ncontent-length: 10000\r\n\r\nslow">>),
+        SrvPid = receive {srv_pid, P} -> P after 5000 -> ct:fail(no_srv) end,
+        MRef = erlang:monitor(process, SrvPid),
+        receive
+            {reset_reason, R} -> ?assertEqual(request_timeout, R);
+            Other -> ct:fail({unexpected, Other})
+        after 3000 ->
+            ct:fail(no_reset_on_timeout)
+        end,
+        ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 3000)),
+        receive {'DOWN', MRef, process, SrvPid, _} -> ok
+        after 3000 -> ct:fail(srv_orphaned_after_timeout)
+        end,
+        gen_tcp:close(Sock)
+    after
+        h1:stop_server(Ref)
+    end.
+
+inline_direct_stop_server_resets_and_exits(_Config) ->
+    Test = self(),
+    Handler = fun(Conn, Id, _M, _P, _Hs) ->
+        Test ! {srv_pid, self()},
+        receive
+            {h1, Conn, {data, Id, <<"hold">>, false}} ->
+                Test ! ready_for_stop,
+                receive
+                    {h1, Conn, {stream_reset, Id, Reason}} ->
+                        Test ! {reset_reason, Reason}
+                after 3000 ->
+                    Test ! inline_blocked
+                end
+        after 3000 ->
+            Test ! no_first_chunk
+        end
+    end,
+    {ok, Ref} = h1:start_server(0, #{transport => tcp,
+                                     handler => Handler,
+                                     handler_mode => inline,
+                                     acceptors => 1}),
+    Sock = connect_tcp(h1:server_port(Ref)),
+    try
+        ok = gen_tcp:send(Sock,
+            <<"POST /hold HTTP/1.1\r\nhost: x\r\ncontent-length: 10000\r\n\r\nhold">>),
+        SrvPid = receive {srv_pid, P} -> P after 5000 -> ct:fail(no_srv) end,
+        MRef = erlang:monitor(process, SrvPid),
+        receive ready_for_stop -> ok after 5000 -> ct:fail(not_ready) end,
+        ok = h1:stop_server(Ref),
+        receive
+            {reset_reason, R} -> ?assertEqual(normal, R);
+            Other -> ct:fail({unexpected, Other})
+        after 3000 ->
+            ct:fail(no_reset_on_stop_server)
+        end,
+        ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 3000)),
+        receive {'DOWN', MRef, process, SrvPid, _} -> ok
+        after 3000 -> ct:fail(srv_orphaned_after_stop)
+        end
+    after
+        gen_tcp:close(Sock),
+        h1:stop_server(Ref)
+    end.
+
+%% With h1:serve_socket/2 in direct inline mode, killing the caller must:
+%% (a) deliver `{stream_reset, Id, caller_down}' to an inline handler waiting
+%%     for body chunks and close the socket cleanly;
+%% (b) close the socket immediately even while an inline handler is busy and
+%%     has not yet returned or polled its mailbox.
+inline_direct_serve_socket_caller_death_closes_immediately(_Config) ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {packet, raw},
+                                 {reuseaddr, true}]),
+    {ok, {_, Port}} = inet:sockname(L),
+    Test = self(),
+    try
+        %% Subcase (a): direct inline handler blocked reading body chunks.
+        Sock1 = connect_tcp(Port),
+        Owner1 = spawn(fun() ->
+            {ok, Accepted} = gen_tcp:accept(L, 5000),
+            Handler = fun(Conn, Id, _M, _P, _Hs) ->
+                receive
+                    {h1, Conn, {data, Id, <<"p1">>, false}} ->
+                        Test ! waiting_body,
+                        receive
+                            {h1, Conn, {stream_reset, Id, Reason}} ->
+                                Test ! {caller_reset, Reason}
+                        after 3000 ->
+                            Test ! caller_reset_timeout
+                        end
+                after 3000 ->
+                    Test ! no_p1
+                end
+            end,
+            {ok, SrvPid} = h1:serve_socket(Accepted, #{handler => Handler,
+                                                       handler_mode => inline}),
+            Test ! {srv1, SrvPid},
+            receive stop -> ok end
+        end),
+        Srv1 = receive {srv1, P1} -> P1 after 5000 -> ct:fail(no_srv1) end,
+        MRef1 = erlang:monitor(process, Srv1),
+        ok = gen_tcp:send(Sock1,
+            <<"POST /u HTTP/1.1\r\nhost: x\r\ncontent-length: 10000\r\n\r\np1">>),
+        receive waiting_body -> ok after 5000 -> ct:fail(not_waiting) end,
+        exit(Owner1, kill),
+        ?assertEqual({error, closed}, gen_tcp:recv(Sock1, 0, 2000)),
+        receive
+            {caller_reset, R} -> ?assertEqual(caller_down, R);
+            Other -> ct:fail({unexpected_subcase_a, Other})
+        after 3000 ->
+            ct:fail(no_caller_reset)
+        end,
+        receive {'DOWN', MRef1, process, Srv1, _} -> ok
+        after 3000 -> ct:fail(srv1_orphaned)
+        end,
+        gen_tcp:close(Sock1),
+
+        %% Subcase (b): direct inline handler blocked in application work (not
+        %% reading its mailbox) — socket MUST close immediately on caller death,
+        %% before the handler ever returns.
+        Sock2 = connect_tcp(Port),
+        Owner2 = spawn(fun() ->
+            {ok, Accepted} = gen_tcp:accept(L, 5000),
+            Handler = fun(_Conn, _Id, _M, _P, _Hs) ->
+                Test ! {handler_stuck, self()},
+                receive release_handler -> ok end
+            end,
+            {ok, SrvPid} = h1:serve_socket(Accepted, #{handler => Handler,
+                                                       handler_mode => inline}),
+            Test ! {srv2, SrvPid},
+            receive stop -> ok end
+        end),
+        Srv2 = receive {srv2, P2} -> P2 after 5000 -> ct:fail(no_srv2) end,
+        MRef2 = erlang:monitor(process, Srv2),
+        ok = gen_tcp:send(Sock2, req(<<"/busy">>)),
+        HandlerPid = receive {handler_stuck, HP} -> HP after 5000 -> ct:fail(not_stuck) end,
+        exit(Owner2, kill),
+        %% Socket must close immediately while the handler is still blocked!
+        ?assertEqual({error, closed}, gen_tcp:recv(Sock2, 0, 2000)),
+        %% Release the handler and verify h1_server then exits cleanly.
+        HandlerPid ! release_handler,
+        receive {'DOWN', MRef2, process, Srv2, _} -> ok
+        after 3000 -> ct:fail(srv2_orphaned)
+        end,
+        gen_tcp:close(Sock2)
+    after
+        gen_tcp:close(L)
+    end.
+
+%% Once a direct inline handler under serve_socket/2 hands a CONNECT socket
+%% off to a tunnel process, caller death must NOT close the handed-off tunnel.
+inline_direct_serve_socket_handover_survives_caller_death(_Config) ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {packet, raw},
+                                 {reuseaddr, true}]),
+    {ok, {_, Port}} = inet:sockname(L),
+    Test = self(),
+    try
+        Sock = connect_tcp(Port),
+        TunnelPid = spawn_link(fun() ->
+            receive
+                {take_tunnel, TSock, Buf} ->
+                    Test ! {tunnel_ready, Buf},
+                    {ok, Data} = gen_tcp:recv(TSock, 4, 5000),
+                    ok = gen_tcp:send(TSock, <<"echo:", Data/binary>>),
+                    gen_tcp:close(TSock)
+            end
+        end),
+        Owner = spawn(fun() ->
+            {ok, Accepted} = gen_tcp:accept(L, 5000),
+            Handler = fun(Conn, Id, <<"CONNECT">>, _Auth, _Hs) ->
+                {ok, gen_tcp, TSock, Buf} = h1:accept_connect(Conn, Id, []),
+                ok = gen_tcp:controlling_process(TSock, TunnelPid),
+                TunnelPid ! {take_tunnel, TSock, Buf},
+                ok
+            end,
+            {ok, SrvPid} = h1:serve_socket(Accepted, #{handler => Handler,
+                                                       handler_mode => inline}),
+            Test ! {srv_handover, SrvPid},
+            receive stop -> ok end
+        end),
+        SrvPid = receive {srv_handover, P} -> P after 5000 -> ct:fail(no_srv) end,
+        MRef = erlang:monitor(process, SrvPid),
+        ok = gen_tcp:send(Sock, <<"CONNECT h:443 HTTP/1.1\r\nhost: h:443\r\n\r\nhi">>),
+        ExpHead = <<"HTTP/1.1 200 Connection Established\r\n\r\n">>,
+        ?assertEqual(ExpHead, recv_exact(Sock, byte_size(ExpHead))),
+        receive {tunnel_ready, <<"hi">>} -> ok after 5000 -> ct:fail(no_tunnel) end,
+        receive {'DOWN', MRef, process, SrvPid, _} -> ok
+        after 3000 -> ct:fail(srv_did_not_exit)
+        end,
+        %% Kill the serve_socket caller AFTER handover: tunnel must stay open.
+        exit(Owner, kill),
+        timer:sleep(50),
+        ok = gen_tcp:send(Sock, <<"ping">>),
+        ?assertEqual(<<"echo:ping">>, recv_exact(Sock, 9)),
+        gen_tcp:close(Sock)
+    after
+        gen_tcp:close(L)
+    end.
+
+%% Even if a direct inline handler mistakenly drains `{closed, _}' and
+%% `{'EXIT', Conn, _}' from its mailbox before returning, h1_server must still
+%% detect that Conn is dead and exit rather than blocking forever.
+inline_direct_swallowed_closed_does_not_orphan(_Config) ->
+    Test = self(),
+    Handler = fun(Conn, Id, _M, _P, _Hs) ->
+        Test ! {srv_pid, self()},
+        receive {h1, Conn, {data, Id, <<"x">>, false}} -> ok end,
+        Test ! ready,
+        %% Intentionally swallow reset, closed, and EXIT messages.
+        receive {h1, Conn, {stream_reset, Id, peer_closed}} -> ok after 3000 -> ct:fail(no_reset) end,
+        receive {h1, Conn, {closed, _}} -> ok after 3000 -> ok end,
+        receive {'EXIT', Conn, _} -> ok after 3000 -> ok end,
+        drain_all_from(Conn),
+        ok
+    end,
+    {ok, Ref} = h1:start_server(0, #{transport => tcp,
+                                     handler => Handler,
+                                     handler_mode => inline,
+                                     acceptors => 1}),
+    try
+        Sock = connect_tcp(h1:server_port(Ref)),
+        ok = gen_tcp:send(Sock,
+            <<"POST /s HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\nx">>),
+        SrvPid = receive {srv_pid, P} -> P after 5000 -> ct:fail(no_srv) end,
+        MRef = erlang:monitor(process, SrvPid),
+        receive ready -> ok after 5000 -> ct:fail(not_ready) end,
+        ok = gen_tcp:close(Sock),
+        receive {'DOWN', MRef, process, SrvPid, _} -> ok
+        after 3000 -> ct:fail(srv_orphaned_after_swallow)
+        end
+    after
+        h1:stop_server(Ref)
+    end.
+
+inline_direct_accept_upgrade(_Config) ->
+    Handler = fun(Conn, Id, <<"GET">>, <<"/ws">>, _Hs, _Info) ->
+        {ok, Sock, Buf} = h1:accept_upgrade(Conn, Id, []),
+        ok = gen_tcp:send(Sock, <<"up:", Buf/binary>>),
+        gen_tcp:close(Sock)
+    end,
+    {ok, Ref} = h1:start_server(0, #{transport => tcp,
+                                     handler => Handler,
+                                     handler_mode => inline,
+                                     acceptors => 1}),
+    try
+        Sock = connect_tcp(h1:server_port(Ref)),
+        ok = gen_tcp:send(Sock,
+            <<"GET /ws HTTP/1.1\r\nhost: x\r\nconnection: upgrade\r\n"
+              "upgrade: demo\r\n\r\npayload">>),
+        {closed, Raw} = recv_all(Sock),
+        ?assertMatch({0, _}, binary:match(Raw, <<"HTTP/1.1 101 Switching Protocols\r\n">>)),
+        ?assertNotEqual(nomatch, binary:match(Raw, <<"\r\n\r\nup:payload">>)),
+        gen_tcp:close(Sock)
+    after
+        h1:stop_server(Ref)
+    end.
+
+%% Raw-socket verification for Finding 3: a 30-byte folded header block split
+%% across TCP segments with a pause between them succeeds at limit=30 and
+%% returns 431 (without running the handler) at limit=29.
+raw_socket_obs_fold_split_at_exact_limit(_Config) ->
+    Test = self(),
+    Handler = fun(Conn, Id, _M, _P, Headers) ->
+        Val = proplists:get_value(<<"x-test">>, Headers, <<>>),
+        Test ! {obs_ran, Val},
+        h1:respond(Conn, Id, 200, [], Val)
+    end,
+    ReqLine = <<"GET / HTTP/1.1\r\n">>,
+    HdrBlock = <<"Host: a\r\nX-Test: foo\r\n bar\r\n\r\n">>,
+    ?assertEqual(30, byte_size(HdrBlock)),
+    Wire = <<ReqLine/binary, HdrBlock/binary>>,
+    ReqLen = byte_size(ReqLine),
+    {ok, Ref30} = h1:start_server(0, #{transport => tcp,
+                                       handler => Handler,
+                                       max_header_block_size => 30,
+                                       acceptors => 1}),
+    try
+        lists:foreach(fun(HdrOffset) ->
+            K = ReqLen + HdrOffset,
+            <<Part1:K/binary, Part2/binary>> = Wire,
+            Sock = connect_tcp(h1:server_port(Ref30)),
+            ok = gen_tcp:send(Sock, Part1),
+            timer:sleep(25),
+            ok = gen_tcp:send(Sock, Part2),
+            Exp = resp(<<"foo bar">>),
+            ?assertEqual(Exp, recv_exact(Sock, byte_size(Exp))),
+            receive {obs_ran, <<"foo bar">>} -> ok after 3000 -> ct:fail(no_ran) end,
+            gen_tcp:close(Sock)
+        end, [22, 23, 25, 27, 28, 29])
+    after
+        h1:stop_server(Ref30)
+    end,
+    {ok, Ref29} = h1:start_server(0, #{transport => tcp,
+                                       handler => Handler,
+                                       max_header_block_size => 29,
+                                       early_response_drain => 0,
+                                       acceptors => 1}),
+    try
+        K = ReqLen + 25,
+        <<Part1:K/binary, Part2/binary>> = Wire,
+        Sock = connect_tcp(h1:server_port(Ref29)),
+        ok = gen_tcp:send(Sock, Part1),
+        timer:sleep(25),
+        ok = gen_tcp:send(Sock, Part2),
+        {closed, Raw} = recv_all(Sock),
+        ?assertMatch({0, _}, binary:match(Raw, <<"HTTP/1.1 431 ">>)),
+        receive {obs_ran, _} -> ct:fail(handler_ran_on_431) after 150 -> ok end,
+        gen_tcp:close(Sock)
+    after
+        h1:stop_server(Ref29)
+    end.
+
+drain_all_from(Conn) ->
+    receive
+        {h1, Conn, _} -> drain_all_from(Conn);
+        {'EXIT', Conn, _} -> drain_all_from(Conn)
+    after 20 ->
+        ok
     end.
 
 %% ----------------------------------------------------------------------------

@@ -100,6 +100,9 @@
                                         | chunked | no_body,
     %% Did we already emit end_stream=true for incoming body data?
     recv_ended = false    :: boolean(),
+    %% Server: true once `{request, ...}' or `{upgrade, ...}' has actually
+    %% been delivered to the owner (not merely staged during a parse pass).
+    announced = false     :: boolean(),
     %% Client synchronous upgrade bookkeeping.
     upgrade_from          :: undefined | gen_statem:from(),
     upgrade_protocol      :: undefined | binary(),
@@ -116,6 +119,10 @@
     transport              :: gen_tcp | ssl,
     owner                  :: pid(),
     owner_ref              :: reference(),
+    %% Optional monitor on the `h1:serve_socket/2' caller so caller death
+    %% closes the socket immediately even while an inline handler is running
+    %% inside `h1_server'.
+    caller_ref             :: undefined | reference(),
     peer                   :: {inet:ip_address(), inet:port_number()} | undefined,
     %% Certificate the peer presented in the TLS handshake, read once at
     %% start so it does not depend on the socket afterwards.
@@ -204,7 +211,12 @@
     recv_unconsumed = 0    :: non_neg_integer(),
     recv_paused = false    :: boolean(),
     %% Parser limits forwarded from opts.
-    parser_opts = []       :: [h1_parse_erl:parser_option()]
+    parser_opts = []       :: [h1_parse_erl:parser_option()],
+    %% Server: outbound protocol events staged during a single `drive_parser'
+    %% pass (stored in reverse order). Flushed only once the pass completes
+    %% without a parse error so a same-read rejection (e.g. 413 body_too_large)
+    %% never dispatches `{request, ...}' to the application handler.
+    staged_events = []     :: [{pid(), term()}]
 }).
 
 %% ----------------------------------------------------------------------------
@@ -439,6 +451,10 @@ callback_mode() -> handle_event_function.
 init({Mode, Socket, Owner, Opts}) ->
     process_flag(trap_exit, true),
     Ref = erlang:monitor(process, Owner),
+    CallerRef = case maps:get(caller, Opts, undefined) of
+        Caller when is_pid(Caller) -> erlang:monitor(process, Caller);
+        _ -> undefined
+    end,
     Transport = transport_of(Socket),
     ParserOpts = parser_opts_from(Mode, Opts),
     Parser = h1_parse_erl:parser(ParserOpts),
@@ -457,6 +473,7 @@ init({Mode, Socket, Owner, Opts}) ->
         transport = Transport,
         owner = Owner,
         owner_ref = Ref,
+        caller_ref = CallerRef,
         peer = Peer,
         peercert = sock_peercert(Transport, Socket),
         conn_info = sock_connection_info(Socket),
@@ -671,6 +688,9 @@ handle_event(info, {'DOWN', Ref, process, _Pid, _Reason}, _S,
              #state{owner_ref = Ref} = State) ->
     {stop, {shutdown, owner_down}, State};
 handle_event(info, {'DOWN', Ref, process, _Pid, _Reason}, _S,
+             #state{caller_ref = Ref} = State) when is_reference(Ref) ->
+    {stop, {shutdown, caller_down}, State};
+handle_event(info, {'DOWN', Ref, process, _Pid, _Reason}, _S,
              #state{mode = client} = State) ->
     %% The handler of a `manual' response is gone: nobody will consume, so
     %% release the window instead of leaving the socket paused.
@@ -767,9 +787,13 @@ handle_event({call, From}, {cancel_stream, StreamId, _Reason}, _S,
         {ok, Stream} ->
             _ = emit_to_owner_or_handler(Stream,
                 {stream_reset, StreamId, cancel}, State),
+            %% Mark closed before server_cancel so terminate/3 does not emit
+            %% a second stream_reset for this stream.
+            State1 = put_stream(Stream#stream{state = closed,
+                                              closed_reason = cancel}, State),
             %% A cancelled request must not leave the socket paused by its
             %% window.
-            server_cancel(From, StreamId, release_window_of(StreamId, State));
+            server_cancel(From, StreamId, release_window_of(StreamId, State1));
         error ->
             %% Its response already ended: nothing is unfinished on the wire.
             {keep_state, State#state{close_after = true}, [{reply, From, ok}]}
@@ -834,7 +858,8 @@ handle_event(_EventType, _Event, _S, _State) ->
     keep_state_and_data.
 
 terminate(Reason, _State, #state{socket = Socket, transport = T, owner = Owner,
-                                 socket_handed_off = HandedOff}) ->
+                                 socket_handed_off = HandedOff} = State) ->
+    _ = try emit_server_stream_resets(Reason, State) catch _:_ -> ok end,
     try notify(Owner, {closed, Reason}, self()) catch _:_ -> ok end,
     _ = case HandedOff of
         false -> try close_socket(T, Socket) catch _:_ -> ok end;
@@ -1164,26 +1189,30 @@ handle_socket_data(Data, #state{mode = server, held = Held} = State)
 handle_socket_data(Data, #state{parser = P, mode = Mode} = State) ->
     case drive_parser(h1_parse_erl:execute(P, Data), State, Mode) of
         {ok, #state{upgrade_pending = true} = State1} ->
+            State1b = flush_staged(State1),
             %% A tunnel handshake is pending: keep the socket passive so
             %% post-handshake bytes are handed to the new owner intact
             %% rather than parsed as the next HTTP message.
-            Actions = idle_timeout_actions(State1),
-            {keep_state, set_active_false(State1), Actions};
+            Actions = idle_timeout_actions(State1b),
+            {keep_state, set_active_false(State1b), Actions};
         {ok, State1} ->
-            case cancel_due(State1) of
+            State1b = flush_staged(State1),
+            case cancel_due(State1b) of
                 true ->
                     %% Every response owed before the cancelled request has
                     %% been read.
-                    {stop, normal, State1};
+                    {stop, normal, State1b};
                 false ->
-                    {State2, ReqActions} = request_timer_actions(State1),
+                    {State2, ReqActions} = request_timer_actions(State1b),
                     Actions = idle_timeout_actions(State2) ++ ReqActions,
                     {keep_state, rearm(State2), Actions}
             end;
         {upgrade_client, Stream, NewParser, State1} ->
             complete_client_upgrade(Stream, NewParser, State1);
         {error, Reason, State1} ->
-            answer_parse_error(Reason, State1)
+            %% Discard any events staged during this failing parse pass so a
+            %% rejected request is never delivered to application code.
+            answer_parse_error(Reason, State1#state{staged_events = []})
     end.
 
 %% A server answers a malformed or over-limit request with the status
@@ -1193,7 +1222,8 @@ handle_socket_data(Data, #state{parser = P, mode = Mode} = State) ->
 answer_parse_error(Reason, #state{mode = server} = State) ->
     case answerable(Reason, State) of
         true ->
-            State1 = send_error_response(Reason, State),
+            State0 = abort_current_stream(Reason, State),
+            State1 = send_error_response(Reason, State0),
             %% The rest of a malformed request cannot be known, so the
             %% close is always staged.
             server_close({shutdown, Reason}, [], State1#state.drain_budget,
@@ -1203,6 +1233,26 @@ answer_parse_error(Reason, #state{mode = server} = State) ->
     end;
 answer_parse_error(Reason, State) ->
     {stop, {shutdown, Reason}, State}.
+
+%% When a parse error aborts a stream that was already announced to the owner
+%% on an earlier read (e.g. body_too_large or malformed chunk on packet #2),
+%% notify it immediately with `{stream_reset, Id, Reason}' before entering
+%% lingering_close, and drop the stream so terminate/3 will not reset it again.
+%% If the stream was never announced (same-read rejection), just drop it.
+abort_current_stream(_Reason, #state{current_stream = undefined} = State) ->
+    State;
+abort_current_stream(Reason, #state{current_stream = Id,
+                                    streams = Streams} = State) ->
+    case maps:find(Id, Streams) of
+        {ok, #stream{announced = true, state = S} = Stream} when S =/= closed ->
+            _ = emit_to_owner_or_handler(
+                  Stream, {stream_reset, Id, Reason}, State),
+            State#state{streams = maps:remove(Id, Streams)};
+        {ok, _Stream} ->
+            State#state{streams = maps:remove(Id, Streams)};
+        error ->
+            State
+    end.
 
 answerable(Reason, State) ->
     case h1_error:classify(Reason) of
@@ -1411,10 +1461,10 @@ on_request_headers_complete(Stream1, Headers, State, Id) ->
         {upgrade, Proto} ->
             Stream2 = Stream1#stream{state = half_closed_remote},
             State1 = put_stream(Stream2, State#state{upgrade_pending = true}),
-            notify(State1#state.owner,
-                   {upgrade, Id, Proto, Stream1#stream.method,
-                    Stream1#stream.path, Headers}, self()),
-            {pause, State1};
+            State2 = stage_owner_event(
+                       {upgrade, Id, Proto, Stream1#stream.method,
+                        Stream1#stream.path, Headers}, State1),
+            {pause, State2};
         no_upgrade ->
             Expect = h1_parse_erl:get(Parser, expect),
             HasExpect = Expect =:= <<"100-continue">>,
@@ -1425,10 +1475,10 @@ on_request_headers_complete(Stream1, Headers, State, Id) ->
             ConnHdr = h1_parse_erl:get(Parser, connection),
             State2 = apply_request_close_policy(State1, Id, ConnHdr,
                         Stream1#stream.version),
-            notify(State2#state.owner,
-                   {request, Id, Stream1#stream.method,
-                    Stream1#stream.path, Headers}, self()),
-            {continue, State2}
+            State3 = stage_owner_event(
+                       {request, Id, Stream1#stream.method,
+                        Stream1#stream.path, Headers}, State2),
+            {continue, State3}
     end.
 
 missing_host_on_http_1_1(#stream{version = {1, 1}}, Headers) ->
@@ -1533,8 +1583,8 @@ peer_asks_close(Conn, Version) ->
 
 deliver_data(Chunk, EndStream, #state{current_stream = Id} = State)
     when Id =/= undefined ->
-    emit_to_owner_or_handler_lookup(Id, {data, Id, Chunk, EndStream},
-                                    count_recv(Chunk, State));
+    stage_or_emit_lookup(Id, {data, Id, Chunk, EndStream},
+                         count_recv(Chunk, State));
 deliver_data(_Chunk, _EndStream, State) ->
     State.
 
@@ -1544,6 +1594,54 @@ count_recv(Chunk, #state{recv_flow = manual, recv_unconsumed = U} = State) ->
     State#state{recv_unconsumed = U + byte_size(Chunk)};
 count_recv(_Chunk, State) ->
     State.
+
+stage_owner_event(Event, #state{owner = Owner, staged_events = Staged} = State) ->
+    State#state{staged_events = [{Owner, Event} | Staged]}.
+
+stage_or_emit_lookup(Id, Event, #state{mode = server} = State) ->
+    Target = case maps:find(Id, State#state.streams) of
+        {ok, #stream{handler = Pid}} when is_pid(Pid) -> Pid;
+        _ -> State#state.owner
+    end,
+    State#state{staged_events = [{Target, Event} | State#state.staged_events]};
+stage_or_emit_lookup(Id, Event, State) ->
+    emit_to_owner_or_handler_lookup(Id, Event, State).
+
+stage_or_emit_stream(#stream{handler = Pid}, Event, #state{mode = server} = State)
+    when is_pid(Pid) ->
+    State#state{staged_events = [{Pid, Event} | State#state.staged_events]};
+stage_or_emit_stream(_Stream, Event, #state{mode = server, owner = Owner} = State) ->
+    State#state{staged_events = [{Owner, Event} | State#state.staged_events]};
+stage_or_emit_stream(Stream, Event, State) ->
+    emit_to_owner_or_handler(Stream, Event, State).
+
+%% Flush events staged during a successful server parse pass in FIFO order,
+%% fast-pathing 0/1/2 events (every single-packet GET/POST) without reversing.
+flush_staged(#state{staged_events = []} = State) ->
+    State;
+flush_staged(#state{staged_events = [E1]} = State) ->
+    send_staged(E1, State#state{staged_events = []});
+flush_staged(#state{staged_events = [E2, E1]} = State) ->
+    State1 = send_staged(E1, State#state{staged_events = []}),
+    send_staged(E2, State1);
+flush_staged(#state{staged_events = Events} = State) ->
+    lists:foldl(fun send_staged/2,
+                State#state{staged_events = []},
+                lists:reverse(Events)).
+
+send_staged({Target, Event}, State) ->
+    Target ! {h1, self(), Event},
+    case Event of
+        {request, Id, _, _, _} -> mark_stream_announced(Id, State);
+        {upgrade, Id, _, _, _, _} -> mark_stream_announced(Id, State);
+        _ -> State
+    end.
+
+mark_stream_announced(Id, #state{streams = Streams} = State) ->
+    case maps:find(Id, Streams) of
+        {ok, Stream} -> put_stream(Stream#stream{announced = true}, State);
+        error -> State
+    end.
 
 emit_to_owner_or_handler_lookup(Id, Event, State) ->
     case maps:find(Id, State#state.streams) of
@@ -1588,7 +1686,11 @@ after_message_done(Rest, #state{mode = server, current_stream = Id} = State) ->
             %% responses go out in request order (RFC 9112 §9.3.2).
             {ok, State2#state{held = Rest}};
         true when Rest =/= <<>> ->
-            drive_parser(h1_parse_erl:execute(State2#state.parser, Rest), State2, server);
+            %% Flush events for the finished request before parsing the next
+            %% one so an error in the next request cannot drop them.
+            State3 = flush_staged(State2),
+            drive_parser(h1_parse_erl:execute(State3#state.parser, Rest),
+                         State3, server);
         true ->
             {ok, State2}
     end;
@@ -1611,7 +1713,7 @@ finalize_request(Id, State) ->
             State2 = case Stream0#stream.recv_ended orelse Stream0#stream.state =:= closed of
                 true -> State1;
                 false ->
-                    emit_to_owner_or_handler(Stream0,
+                    stage_or_emit_stream(Stream0,
                         {data, Id, <<>>, true}, State1)
             end,
             Stream1 = maps:get(Id, State2#state.streams, Stream0),
@@ -1660,7 +1762,7 @@ finalize_response(Id, State) ->
 emit_trailers_if_any(_Id, #stream{trailers = []}, State) -> State;
 emit_trailers_if_any(Id, #stream{trailers = Trs} = Stream, State) ->
     Ordered = lists:reverse(Trs),
-    State1 = emit_to_owner_or_handler(Stream, {trailers, Id, Ordered}, State),
+    State1 = stage_or_emit_stream(Stream, {trailers, Id, Ordered}, State),
     Stream1 = (maps:get(Id, State1#state.streams, Stream))#stream{
         trailers = [], recv_ended = true},
     put_stream(Stream1, State1).
@@ -2700,9 +2802,37 @@ handle_socket_closed(#state{} = State0, Reason) ->
     %% end-of-stream data event to the owner before declaring the
     %% connection closed. If the parser was in the middle of a framed
     %% body, signal truncation via `{closed, {incomplete_body, _}}'.
-    State = maybe_finalize_close_delimited(State0, Reason),
+    State1 = maybe_finalize_close_delimited(State0, Reason),
+    State = emit_server_stream_resets(Reason, State1),
     notify(State#state.owner, {closed, Reason}, self()),
     {stop, {shutdown, Reason}, State}.
+
+%% Server: notify any open, already-announced streams before closing the
+%% connection so direct owners / inline handlers blocked reading body chunks
+%% unblock with `{stream_reset, StreamId, Reason}' ahead of `{closed, ...}'.
+%% Marks notified streams closed so a later terminate/3 call never duplicates
+%% the reset.
+emit_server_stream_resets(Reason, #state{mode = server,
+                                         socket_handed_off = false,
+                                         streams = Streams} = State)
+  when map_size(Streams) > 0 ->
+    ResetReason = reset_reason(Reason),
+    Streams1 = maps:map(
+        fun(Id, #stream{announced = true, state = S} = Stream)
+              when S =/= closed ->
+            _ = emit_to_owner_or_handler(
+                  Stream, {stream_reset, Id, ResetReason}, State),
+            Stream#stream{state = closed, closed_reason = ResetReason};
+           (_Id, Stream) ->
+            Stream
+        end,
+        Streams),
+    State#state{streams = Streams1};
+emit_server_stream_resets(_Reason, State) ->
+    State.
+
+reset_reason({shutdown, Reason}) -> Reason;
+reset_reason(Reason) -> Reason.
 
 maybe_finalize_close_delimited(#state{mode = client,
                                       current_stream = Id,

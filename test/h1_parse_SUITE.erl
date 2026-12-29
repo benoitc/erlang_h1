@@ -53,7 +53,12 @@
     parse_coalesced_trailers_under_header_block_limit/1,
     parse_header_block_limit_terminated_and_dribbled/1,
     parse_trailer_block_limit_enforced/1,
-    parse_method_and_uri_size_boundaries/1
+    parse_method_and_uri_size_boundaries/1,
+    parse_obs_fold_exact_limit_every_split/1,
+    parse_obs_fold_multiple_continuations_every_split/1,
+    parse_obs_fold_coalesced_body_and_pipeline_every_split/1,
+    parse_obs_fold_trailers_every_split/1,
+    parse_obs_fold_resource_limits_still_enforced/1
 ]).
 
 all() ->
@@ -99,7 +104,12 @@ groups() ->
        parse_coalesced_trailers_under_header_block_limit,
        parse_header_block_limit_terminated_and_dribbled,
        parse_trailer_block_limit_enforced,
-       parse_method_and_uri_size_boundaries]}
+       parse_method_and_uri_size_boundaries,
+       parse_obs_fold_exact_limit_every_split,
+       parse_obs_fold_multiple_continuations_every_split,
+       parse_obs_fold_coalesced_body_and_pipeline_every_split,
+       parse_obs_fold_trailers_every_split,
+       parse_obs_fold_resource_limits_still_enforced]}
     ].
 
 %% ----------------------------------------------------------------------------
@@ -607,6 +617,223 @@ parse_method_and_uri_size_boundaries(_Config) ->
                  h1_parse:parse_request(<<"GET\r\n\r\n">>)),
     ?assertEqual({error, bad_request},
                  h1_parse:parse_request(<<"GET /foo\rbar HTTP/1.1\r\nHost: x\r\n\r\n">>)).
+
+%% Finding 3 regression: a 30-byte folded header block at an exact 30-byte
+%% max_header_block_size must count each original wire byte once and yield
+%% identical results across every split point (including CR/LF boundaries and
+%% splits inside the continuation line) as well as 1-byte-at-a-time streaming.
+parse_obs_fold_exact_limit_every_split(_Config) ->
+    ReqLine = <<"GET / HTTP/1.1\r\n">>,
+    HdrBlock = <<"Host: a\r\nX-Test: foo\r\n bar\r\n\r\n">>,
+    ?assertEqual(30, byte_size(HdrBlock)),
+    Wire = <<ReqLine/binary, HdrBlock/binary>>,
+    ExpectedHdrs = [{<<"host">>, <<"a">>}, {<<"x-test">>, <<"foo bar">>}],
+    %% Exact limit (30) and below-limit (31) must succeed at every split.
+    lists:foreach(fun(Limit) ->
+        Opts = [request, {max_header_block_size, Limit}],
+        assert_parse_identical_all_splits(
+            Wire, Opts, {ok, ExpectedHdrs, <<>>, [], <<>>})
+    end, [30, 31]),
+    %% Above limit by 1 byte (29) must fail with header_block_too_large at
+    %% every split point and 1 byte at a time.
+    assert_parse_identical_all_splits(
+        Wire, [request, {max_header_block_size, 29}],
+        {error, header_block_too_large}),
+    %% Bare-LF line endings at exact (26) and above (25) limits across splits.
+    LfHdrs = <<"Host: a\nX-Test: foo\n bar\n\n">>,
+    ?assertEqual(26, byte_size(LfHdrs)),
+    LfWire = <<"GET / HTTP/1.1\n", LfHdrs/binary>>,
+    assert_parse_identical_all_splits(
+        LfWire, [request, {max_header_block_size, 26}],
+        {ok, ExpectedHdrs, <<>>, [], <<>>}),
+    assert_parse_identical_all_splits(
+        LfWire, [request, {max_header_block_size, 25}],
+        {error, header_block_too_large}).
+
+%% Multiple obs-fold continuations (SP, HTAB, extra spaces, empty fold) must
+%% unfold identically and honor exact/below/above limits at every split point.
+parse_obs_fold_multiple_continuations_every_split(_Config) ->
+    ReqLine = <<"GET /m HTTP/1.1\r\n">>,
+    HdrBlock = <<"Host: a\r\nX-M: one\r\n two\r\n\tthree\r\n  four\r\n \r\n\r\n">>,
+    Exact = byte_size(HdrBlock),
+    Wire = <<ReqLine/binary, HdrBlock/binary>>,
+    Expected = stream_parse_chunks([Wire], [request, {max_header_block_size, Exact}]),
+    ?assertMatch({ok, [{<<"host">>, <<"a">>},
+                       {<<"x-m">>, <<"one two three  four">>}], <<>>, [], <<>>},
+                 Expected),
+    assert_parse_identical_all_splits(
+        Wire, [request, {max_header_block_size, Exact}], Expected),
+    assert_parse_identical_all_splits(
+        Wire, [request, {max_header_block_size, Exact + 1}], Expected),
+    assert_parse_identical_all_splits(
+        Wire, [request, {max_header_block_size, Exact - 1}],
+        {error, header_block_too_large}).
+
+%% Folded headers at exact max_header_block_size followed by coalesced POST
+%% body bytes or a coalesced pipelined request must never charge those
+%% trailing bytes against the header block at any split point.
+parse_obs_fold_coalesced_body_and_pipeline_every_split(_Config) ->
+    Body = binary:copy(<<"B">>, 4096),
+    ReqLine = <<"POST /up HTTP/1.1\r\n">>,
+    HdrBlock = <<"Host: a\r\nContent-Length: 4096\r\nX-F: one\r\n two\r\n\r\n">>,
+    Exact = byte_size(HdrBlock),
+    Head = <<ReqLine/binary, HdrBlock/binary>>,
+    Wire = <<Head/binary, Body/binary>>,
+    ExpectedHdrs = [{<<"host">>, <<"a">>},
+                    {<<"content-length">>, <<"4096">>},
+                    {<<"x-f">>, <<"one two">>}],
+    ExpectedOk = {ok, ExpectedHdrs, Body, [], <<>>},
+    %% Whole, every split through the entire head and into the body, plus
+    %% 1-byte-at-a-time across the head with coalesced bulk body.
+    ?assertEqual(ExpectedOk,
+                 stream_parse_chunks([Wire], [request, {max_header_block_size, Exact}])),
+    lists:foreach(fun(K) ->
+        <<A:K/binary, B/binary>> = Wire,
+        ?assertEqual(ExpectedOk,
+                     stream_parse_chunks([A, B], [request, {max_header_block_size, Exact}])),
+        ?assertEqual({error, header_block_too_large},
+                     stream_parse_chunks([A, B], [request, {max_header_block_size, Exact - 1}]))
+    end, lists:seq(1, byte_size(Head) + 16)),
+    ByteHeadChunks = [<<C>> || <<C>> <= Head] ++ [Body],
+    ?assertEqual(ExpectedOk,
+                 stream_parse_chunks(ByteHeadChunks,
+                                     [request, {max_header_block_size, Exact}])),
+    %% Coalesced pipelined second request after folded headers at exact limit.
+    PipeReqLine = <<"GET /1 HTTP/1.1\r\n">>,
+    PipeHdrs = <<"Host: a\r\nX-F: aa\r\n bb\r\n\r\n">>,
+    PipeExact = byte_size(PipeHdrs),
+    NextReq = <<"GET /2 HTTP/1.1\r\nHost: a\r\n\r\n">>,
+    PipeWire = <<PipeReqLine/binary, PipeHdrs/binary, NextReq/binary>>,
+    PipeOk = {ok, [{<<"host">>, <<"a">>}, {<<"x-f">>, <<"aa bb">>}], <<>>, [], NextReq},
+    lists:foreach(fun(K) ->
+        <<A:K/binary, B/binary>> = PipeWire,
+        ?assertEqual(PipeOk,
+                     stream_parse_chunks([A, B], [request, {max_header_block_size, PipeExact}])),
+        ?assertEqual({error, header_block_too_large},
+                     stream_parse_chunks([A, B], [request, {max_header_block_size, PipeExact - 1}]))
+    end, lists:seq(1, byte_size(PipeReqLine) + PipeExact + 4)).
+
+%% Folded trailers in chunked transfer encoding (multiple continuations +
+%% coalesced pipelined request) at exact, below, and above max_header_block_size
+%% across every split point in the trailer block.
+parse_obs_fold_trailers_every_split(_Config) ->
+    Head = <<"POST /t HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+             "5\r\nhello\r\n0\r\n">>,
+    TrBlock = <<"X-Tr: one\r\n two\r\n\tthree\r\nX-Sign: abcd12345678\r\n\r\n">>,
+    TrExact = byte_size(TrBlock),
+    %% Request headers are 39 bytes; trailer block is 49 bytes so TrExact is
+    %% strictly the binding limit on the trailer block.
+    ?assert(TrExact > 39),
+    NextReq = <<"GET /after HTTP/1.1\r\nHost: a\r\n\r\n">>,
+    Wire = <<Head/binary, TrBlock/binary, NextReq/binary>>,
+    ExpectedOk = {ok,
+                  [{<<"host">>, <<"a">>}, {<<"transfer-encoding">>, <<"chunked">>}],
+                  <<"hello">>,
+                  [{<<"x-tr">>, <<"one two three">>}, {<<"x-sign">>, <<"abcd12345678">>}],
+                  NextReq},
+    ?assertEqual(ExpectedOk,
+                 stream_parse_chunks([Wire], [request, {max_header_block_size, TrExact}])),
+    ?assertEqual(ExpectedOk,
+                 stream_parse_chunks([Wire], [request, {max_header_block_size, TrExact + 1}])),
+    ?assertEqual({error, header_block_too_large},
+                 stream_parse_chunks([Wire], [request, {max_header_block_size, TrExact - 1}])),
+    HeadLen = byte_size(Head),
+    lists:foreach(fun(Offset) ->
+        K = HeadLen + Offset,
+        <<A:K/binary, B/binary>> = Wire,
+        ?assertEqual(ExpectedOk,
+                     stream_parse_chunks([A, B], [request, {max_header_block_size, TrExact}])),
+        ?assertEqual(ExpectedOk,
+                     stream_parse_chunks([A, B], [request, {max_header_block_size, TrExact + 1}])),
+        ?assertEqual({error, header_block_too_large},
+                     stream_parse_chunks([A, B], [request, {max_header_block_size, TrExact - 1}]))
+    end, lists:seq(0, TrExact + 2)),
+    %% 1-byte-at-a-time across the entire trailer block.
+    TrBytes = [Head | [<<C>> || <<C>> <= TrBlock]] ++ [NextReq],
+    ?assertEqual(ExpectedOk,
+                 stream_parse_chunks(TrBytes, [request, {max_header_block_size, TrExact}])),
+    ?assertEqual({error, header_block_too_large},
+                 stream_parse_chunks(TrBytes, [request, {max_header_block_size, TrExact - 1}])).
+
+%% Resource limits stay enforced on folded headers/trailers across splits:
+%% max_header_value_size (exact vs +1 including CR/LF split), dribbled
+%% incomplete obs-fold exceeding max_header_block_size, and forbidden trailers.
+parse_obs_fold_resource_limits_still_enforced(_Config) ->
+    %% Folded value of exact length 10 ("12345 6789") vs length 11 ("12345 67890")
+    WireExact = <<"GET / HTTP/1.1\r\nHost: a\r\nX-V: 12345\r\n 6789\r\n\r\n">>,
+    WireOver  = <<"GET / HTTP/1.1\r\nHost: a\r\nX-V: 12345\r\n 67890\r\n\r\n">>,
+    ValOpts = [request, {max_header_name_size, 4}, {max_header_value_size, 10}],
+    assert_parse_identical_all_splits(
+        WireExact, ValOpts,
+        {ok, [{<<"host">>, <<"a">>}, {<<"x-v">>, <<"12345 6789">>}], <<>>, [], <<>>}),
+    assert_parse_identical_all_splits(
+        WireOver, ValOpts, {error, header_value_too_long}),
+    %% Dribbled incomplete obs-fold exceeding max_header_block_size rejects
+    %% immediately without waiting for CRLF.
+    P0 = h1_parse:parser([request, {max_header_block_size, 40}]),
+    {request, _, _, _, P1} = h1_parse:execute(P0, <<"GET / HTTP/1.1\r\n">>),
+    {more, P2} = h1_parse:execute(P1, <<"X-D: abc\r\n ">>),
+    {more, P3} = h1_parse:execute(P2, <<"0123456789">>),
+    {more, P4} = h1_parse:execute(P3, <<"0123456789">>),
+    ?assertEqual({error, header_block_too_large},
+                 h1_parse:execute(P4, <<"0123456789">>)),
+    %% Forbidden trailer using obs-fold is still rejected across all splits.
+    BadTrWire = <<"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+                  "1\r\na\r\n0\r\nHost: evil\r\n cont\r\n\r\n">>,
+    assert_parse_identical_all_splits(BadTrWire, [request], {error, forbidden_trailer}).
+
+assert_parse_identical_all_splits(Wire, Opts, Expected) ->
+    ?assertEqual(Expected, stream_parse_chunks([Wire], Opts)),
+    lists:foreach(fun(K) ->
+        <<A:K/binary, B/binary>> = Wire,
+        ?assertEqual({split, K, Expected},
+                     {split, K, stream_parse_chunks([A, B], Opts)})
+    end, lists:seq(1, byte_size(Wire) - 1)),
+    ByteChunks = [<<C>> || <<C>> <= Wire],
+    ?assertEqual({byte_by_byte, Expected},
+                 {byte_by_byte, stream_parse_chunks(ByteChunks, Opts)}).
+
+stream_parse_chunks(Chunks, Opts) ->
+    P0 = h1_parse:parser(Opts),
+    stream_step(P0, Chunks, [], [], []).
+
+stream_step(P, [], Hdrs, Body, Trs) ->
+    case h1_parse:execute(P) of
+        {done, Rest} ->
+            {ok, lists:reverse(Hdrs), iolist_to_binary(lists:reverse(Body)),
+             lists:reverse(Trs), Rest};
+        {error, _} = E -> E;
+        {more, _} -> {error, unexpected_eof};
+        {more, _, _} -> {error, unexpected_eof};
+        Event -> stream_handle_event(Event, [], Hdrs, Body, Trs)
+    end;
+stream_step(P, [Chunk | More], Hdrs, Body, Trs) ->
+    stream_handle_event(h1_parse:execute(P, Chunk), More, Hdrs, Body, Trs).
+
+stream_handle_event({request, _, _, _, P}, More, Hdrs, Body, Trs) ->
+    stream_drain_buffered(P, More, Hdrs, Body, Trs);
+stream_handle_event({response, _, _, _, P}, More, Hdrs, Body, Trs) ->
+    stream_drain_buffered(P, More, Hdrs, Body, Trs);
+stream_handle_event({header, KV, P}, More, Hdrs, Body, Trs) ->
+    stream_drain_buffered(P, More, [KV | Hdrs], Body, Trs);
+stream_handle_event({headers_complete, P}, More, Hdrs, Body, Trs) ->
+    stream_drain_buffered(P, More, Hdrs, Body, Trs);
+stream_handle_event({ok, Chunk, P}, More, Hdrs, Body, Trs) ->
+    stream_drain_buffered(P, More, Hdrs, [Chunk | Body], Trs);
+stream_handle_event({trailer, KV, P}, More, Hdrs, Body, Trs) ->
+    stream_drain_buffered(P, More, Hdrs, Body, [KV | Trs]);
+stream_handle_event({more, P}, More, Hdrs, Body, Trs) ->
+    stream_step(P, More, Hdrs, Body, Trs);
+stream_handle_event({more, P, _}, More, Hdrs, Body, Trs) ->
+    stream_step(P, More, Hdrs, Body, Trs);
+stream_handle_event({done, Rest}, More, Hdrs, Body, Trs) ->
+    {ok, lists:reverse(Hdrs), iolist_to_binary(lists:reverse(Body)),
+     lists:reverse(Trs), iolist_to_binary([Rest | More])};
+stream_handle_event({error, _} = E, _More, _Hdrs, _Body, _Trs) ->
+    E.
+
+stream_drain_buffered(P, More, Hdrs, Body, Trs) ->
+    stream_handle_event(h1_parse:execute(P), More, Hdrs, Body, Trs).
 
 drain_until_end({error, _} = E, Acc) -> {E, lists:reverse(Acc)};
 drain_until_end({done, _} = D, Acc)  -> {D, lists:reverse(Acc)};

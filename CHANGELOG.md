@@ -29,8 +29,14 @@ follow [Semantic Versioning](https://semver.org/).
 
 - A valid request whose headers fit within `max_header_block_size` could
   be rejected with 431 when its body or a following pipelined request
-  arrived in the same socket read. Only header and trailer bytes now count
-  toward `max_header_block_size`.
+  arrived in the same socket read, or when a folded header or trailer
+  line (`obs-fold`) was split across socket reads. Only original header
+  and trailer bytes now count toward `max_header_block_size`, each once,
+  independent of socket segmentation.
+- Requests rejected for conflicting `Content-Length` values,
+  `Transfer-Encoding` on HTTP/1.0, or forbidden trailer fields now receive
+  a `400 Bad Request` response before the connection closes instead of an
+  abrupt close with no response.
 
 ## [0.15.1] - 2026-12-29
 

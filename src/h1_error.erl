@@ -27,6 +27,9 @@
                       | chunk_too_large
                       | invalid_chunk_terminator
                       | conflicting_framing
+                      | conflicting_content_length
+                      | te_on_http_1_0
+                      | forbidden_trailer
                       | body_too_large
                       | method_too_long
                       | uri_too_long
@@ -65,6 +68,9 @@ classify(chunk_size_too_long)      -> parse_error;
 classify(chunk_too_large)          -> parse_error;
 classify(invalid_chunk_terminator) -> parse_error;
 classify(conflicting_framing)      -> parse_error;
+classify(conflicting_content_length) -> parse_error;
+classify(te_on_http_1_0)           -> parse_error;
+classify(forbidden_trailer)        -> parse_error;
 classify(body_too_large)           -> client_error;
 classify(method_too_long)          -> client_error;
 classify(uri_too_long)             -> client_error;
@@ -99,6 +105,9 @@ status(chunk_size_too_long)      -> 400;
 status(chunk_too_large)          -> 413;
 status(invalid_chunk_terminator) -> 400;
 status(conflicting_framing)      -> 400;
+status(conflicting_content_length) -> 400;
+status(te_on_http_1_0)           -> 400;
+status(forbidden_trailer)        -> 400;
 status(body_too_large)           -> 413;
 status(method_too_long)          -> 400;
 status(uri_too_long)             -> 414;
@@ -127,6 +136,9 @@ format(chunk_size_too_long)      -> "Chunk size line exceeds 16 characters";
 format(chunk_too_large)          -> "Chunk exceeds configured maximum size";
 format(invalid_chunk_terminator) -> "Chunk not terminated with CRLF";
 format(conflicting_framing)      -> "Both Content-Length and Transfer-Encoding present";
+format(conflicting_content_length) -> "Multiple differing Content-Length headers";
+format(te_on_http_1_0)           -> "Transfer-Encoding is not allowed in HTTP/1.0";
+format(forbidden_trailer)        -> "Forbidden header field in trailer section";
 format(body_too_large)           -> "Body exceeds configured maximum size";
 format(method_too_long)          -> "Method token exceeds configured limit";
 format(uri_too_long)             -> "Request URI exceeds configured limit";
@@ -149,6 +161,9 @@ format(Other)                    -> io_lib:format("~p", [Other]).
 classify_test_() ->
     [
         ?_assertEqual(parse_error, classify(bad_request)),
+        ?_assertEqual(parse_error, classify(conflicting_content_length)),
+        ?_assertEqual(parse_error, classify(te_on_http_1_0)),
+        ?_assertEqual(parse_error, classify(forbidden_trailer)),
         ?_assertEqual(timeout,     classify(request_timeout)),
         ?_assertEqual(closed,      classify({closed, normal})),
         ?_assertEqual(other,       classify({whatever, x}))
@@ -157,6 +172,9 @@ classify_test_() ->
 status_test_() ->
     [
         ?_assertEqual(400, status(bad_request)),
+        ?_assertEqual(400, status(conflicting_content_length)),
+        ?_assertEqual(400, status(te_on_http_1_0)),
+        ?_assertEqual(400, status(forbidden_trailer)),
         ?_assertEqual(431, status(line_too_long)),
         ?_assertEqual(413, status(body_too_large)),
         ?_assertEqual(414, status(request_line_too_long)),
